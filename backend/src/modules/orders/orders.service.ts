@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual, randomUUID } from 'crypto';
 import { buildRefundOwed, refundOwedWhere } from './refund-owed';
-import { isMerchantOnlyRefundNote } from '@common/payments/refund-retry-policy';
+import { REFUND_NOTE, isMerchantOnlyRefundNote } from '@common/payments/refund-retry-policy';
 import {
   AnalyticsEventType,
   Coupon,
@@ -55,7 +55,16 @@ import { SettingsService } from '@modules/settings/settings.service';
 import { recordCheckoutPath, recordWebhookEvent } from '@common/observability/metrics';
 import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
 import { assertCouponWithinUsageLimits, finalizeCouponUsageForOrder, releaseCouponUsageForOrder, type CouponLimitClient } from '@common/coupons/coupon-usage';
+import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
 import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
+import {
+  applyStockMovements,
+  buildStockIdempotencyKey,
+  InsufficientStockError,
+  MissingInventoryRowError,
+  type StockMovementInput
+} from '@common/inventory/apply-stock-movement';
+import { invalidateProductsListCache } from '@common/cache/products-list-cache';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
 import {
   AdminRetriggerNotificationInput,
@@ -186,6 +195,28 @@ export class OrdersService {
         }))
       }
     );
+  }
+
+  /**
+   * Drop the cached storefront product list after a committed stock movement.
+   *
+   * Always called AFTER the transaction commits: inside it, a later rollback would have
+   * dropped the cache for a change that never happened. Best effort — a failure here only
+   * costs a stale list until the TTL expires, and must never fail the order operation.
+   */
+  private async invalidateProductsListCacheAfterCommit(context: Record<string, unknown>): Promise<void> {
+    const redis = this.fastify.redis;
+    if (!redis) {
+      return;
+    }
+    try {
+      await invalidateProductsListCache(redis);
+    } catch (error) {
+      this.fastify.log?.warn(
+        { err: error, ...context },
+        'Failed to invalidate products-list cache after an inventory movement'
+      );
+    }
   }
 
   private async updateOrderStatusWithCas(input: {
@@ -1255,7 +1286,13 @@ export class OrdersService {
     return { invoiceNumber: invoice.invoiceNumber, pdfUrl: invoice.pdfUrl };
   }
 
-  async cancelMyOrder(userId: string, orderId: string, input?: CancelOrderInput) {
+  /**
+   * Customer-initiated cancel. The input is intentionally NARROWER than the admin
+   * `CancelOrderInput`: a customer may give a reason but never an amount. Choosing a
+   * partial refund is an admin decision (`adminCancelOrder` / `adminUpdateOrderStatus`);
+   * a customer cancel always refunds the full remaining refundable balance.
+   */
+  async cancelMyOrder(userId: string, orderId: string, input?: { reason?: string }) {
     let queuedRefund = false;
     let refundReason = '';
     const updatedOrder = await this.fastify.prisma.$transaction(async (tx) => {
@@ -1349,34 +1386,26 @@ export class OrdersService {
         if (!existing.payment.providerPaymentId) {
           throw new AppError(ERROR_CODES.CONFLICT, 'Missing provider payment id for refund', 409);
         }
-        if (
-          input?.refundAmountPaise !== undefined &&
-          (input.refundAmountPaise <= 0 ||
-            // Cap against the REMAINING refundable balance, not the full captured
-            // amount — otherwise a PARTIALLY_REFUNDED payment could be re-refunded up
-            // to 100% on each call. (The refunds worker also atomically clamps to the
-            // remaining balance; this is the earlier, clearer rejection.)
-            input.refundAmountPaise >
-              existing.payment.amount -
-                existing.payment.refundedAmountPaise -
-                existing.payment.refundPendingAmountPaise)
-        ) {
-          throw new AppError(
-            ERROR_CODES.VALIDATION_ERROR,
-            'Invalid refund amount for captured payment',
-            400
-          );
-        }
+        // No amount is accepted or validated here any more: the customer cancel body no
+        // longer carries `refundAmountPaise` (core 0.6.1). The refund job is enqueued with
+        // no amount at all, which the refunds worker reads as "the full refundable balance".
         queuedRefund = true;
         refundReason = input?.reason?.trim() || 'Order cancelled and refunded by customer';
       }
 
-      await restoreOrderInventoryOnCancel(tx, {
-        id: existing.id,
-        paymentMode: existing.paymentMode,
-        items: existing.items,
-        statusHistory: existing.statusHistory
-      });
+      await restoreOrderInventoryOnCancel(
+        tx,
+        {
+          id: existing.id,
+          paymentMode: existing.paymentMode,
+          items: existing.items,
+          statusHistory: existing.statusHistory
+        },
+        {
+          actor: { type: 'CUSTOMER', label: userId },
+          reason: `Restocked by customer cancellation of order ${existing.orderNumber}`
+        }
+      );
 
       await releaseCouponUsageForOrder(tx, existing.id);
 
@@ -1414,15 +1443,20 @@ export class OrdersService {
 
     if (queuedRefund) {
       try {
-        await this.enqueueOutboxMessage('refunds', 'initiate-razorpay-refund', {
-          orderId: updatedOrder.id,
-          reason: refundReason,
-          ...(input?.refundAmountPaise !== undefined
-            ? { refundAmountPaise: input.refundAmountPaise }
-            : {}),
-          initiatedBy: 'CUSTOMER',
-          sourceStatus: OrderStatus.CANCELLED
-        });
+        // No `refundAmountPaise`: the worker refunds the full refundable balance. The jobId
+        // is deterministic (and matches `adminCancelOrder`'s full-refund id for the same
+        // order) so a double-click or a retried request cannot queue a second refund job.
+        await this.enqueueOutboxMessage(
+          'refunds',
+          'initiate-razorpay-refund',
+          {
+            orderId: updatedOrder.id,
+            reason: refundReason,
+            initiatedBy: 'CUSTOMER',
+            sourceStatus: OrderStatus.CANCELLED
+          },
+          `initiate-razorpay-refund:${updatedOrder.id}:full:cancelled`
+        );
       } catch (error) {
         await sendTechnicalFailureAlert({
           prisma: this.fastify.prisma,
@@ -1452,6 +1486,7 @@ export class OrdersService {
       updatedOrder.user?.phone ?? null
     );
     await this.enqueueShipmentCancellation(updatedOrder.id, updatedOrder.shipment);
+    await this.invalidateProductsListCacheAfterCommit({ orderId: updatedOrder.id, cause: 'customer-cancel' });
     recordCheckoutPath('/api/v1/orders/:id/cancel', 'success');
     return this.serializeOrder(updatedOrder, {
       exposeProviderReferences: false,
@@ -3580,12 +3615,19 @@ export class OrdersService {
           refundSourceStatus = existing.status;
         }
 
-        await restoreOrderInventoryOnCancel(tx, {
-          id: existing.id,
-          paymentMode: existing.paymentMode,
-          items: existing.items,
-          statusHistory: existing.statusHistory
-        });
+        await restoreOrderInventoryOnCancel(
+          tx,
+          {
+            id: existing.id,
+            paymentMode: existing.paymentMode,
+            items: existing.items,
+            statusHistory: existing.statusHistory
+          },
+          {
+            actor: { type: 'ADMIN' },
+            reason: `Restocked by admin status change of order ${existing.orderNumber} to CANCELLED`
+          }
+        );
 
         await releaseCouponUsageForOrder(tx, existing.id);
       }
@@ -3664,6 +3706,10 @@ export class OrdersService {
 
     if (updatedOrder.status === OrderStatus.CANCELLED) {
       await this.enqueueShipmentCancellation(updatedOrder.id, updatedOrder.shipment);
+      await this.invalidateProductsListCacheAfterCommit({
+        orderId: updatedOrder.id,
+        cause: 'admin-status-cancel'
+      });
     }
 
     if (localStatusNotificationTemplate && updatedOrder.status === input.status) {
@@ -4373,12 +4419,19 @@ export class OrdersService {
         }
       });
 
-      await restoreOrderInventoryOnCancel(tx, {
-        id: existing.id,
-        paymentMode: existing.paymentMode,
-        items: existing.items,
-        statusHistory: existing.statusHistory
-      });
+      await restoreOrderInventoryOnCancel(
+        tx,
+        {
+          id: existing.id,
+          paymentMode: existing.paymentMode,
+          items: existing.items,
+          statusHistory: existing.statusHistory
+        },
+        {
+          actor: { type: 'ADMIN' },
+          reason: `Restocked by admin cancellation of order ${existing.orderNumber}`
+        }
+      );
 
       await releaseCouponUsageForOrder(tx, existing.id);
 
@@ -4460,6 +4513,7 @@ export class OrdersService {
         updatedOrder.user?.phone ?? null
       );
       await this.enqueueShipmentCancellation(updatedOrder.id, updatedOrder.shipment);
+      await this.invalidateProductsListCacheAfterCommit({ orderId: updatedOrder.id, cause: 'admin-cancel' });
     }
 
     return this.serializeOrder(updatedOrder);
@@ -4730,7 +4784,29 @@ export class OrdersService {
     }
 
     if (coupon.type === 'PERCENTAGE_OFF') {
-      return Math.min(Math.floor((baseSubtotal * coupon.value) / 100), baseSubtotal);
+      // Defensive: write-side validation (coupons.service assertCouponValueWithinTypeBounds)
+      // cannot repair rows a client database already holds. A stored percentage above the cap
+      // — typically a paise amount typed into the percent field — would otherwise clamp to the
+      // whole subtotal and give the order away. Clamp, and shout about it: a silently corrected
+      // discount is how this stays unnoticed for months.
+      //
+      // This is the SECOND apply site: cart.service.calculateDiscount previews the discount,
+      // this one writes the order total. Both clamp through the same shared helper so the two
+      // can never drift apart on the number.
+      const { percentage, clamped } = clampStoredCouponPercentage(coupon.value);
+      if (clamped) {
+        this.fastify.log?.error(
+          {
+            couponId: coupon.id,
+            couponCode: coupon.code,
+            storedValue: coupon.value,
+            appliedPercentage: percentage,
+            maxPercentage: MAX_COUPON_PERCENTAGE
+          },
+          'calculateOrderDiscount: PERCENTAGE_OFF coupon has a stored value above the percentage cap — clamped. Fix the coupon: a percentage value is 0-99, a fixed amount needs type FLAT_AMOUNT_OFF.'
+        );
+      }
+      return Math.min(Math.floor((baseSubtotal * percentage) / 100), baseSubtotal);
     }
 
     if (coupon.type === 'FLAT_AMOUNT_OFF') {
@@ -5306,6 +5382,154 @@ export class OrdersService {
     REFUNDED: []
   };
 
+  /**
+   * The lifecycle stage at which returned goods go back on the shelf.
+   *
+   * `PICKED_UP` only means the courier collected the parcel from the customer — the units
+   * are in transit and not yet inspected, so advertising them as sellable would oversell.
+   * `REFUNDED` is reached by the merchant once the goods are back and accepted (the
+   * customer-facing copy for `PICKED_UP` says the refund follows "once they are checked"),
+   * and it is terminal, so exactly one transition enters it.
+   */
+  private static readonly RETURN_RESTOCK_STATUS: ReturnRequestStatus = 'REFUNDED';
+
+  /**
+   * Resolve a return request's `items` JSON into per-variant restock quantities.
+   *
+   * Returns are line-level with partial quantities (`{ orderItemId, quantity }`), so only the
+   * quantities actually returned go back on the shelf. Quantities are clamped to the ordered
+   * quantity and summed per variant, because two order lines can point at the same variant
+   * and one movement key per variant is what keeps the restock idempotent.
+   */
+  private async resolveReturnRestockQuantities(
+    tx: Prisma.TransactionClient,
+    rawItems: unknown
+  ): Promise<Map<string, number>> {
+    const lines = Array.isArray(rawItems) ? rawItems : [];
+    const requested = new Map<string, number>();
+    for (const line of lines) {
+      if (!line || typeof line !== 'object') {
+        continue;
+      }
+      const { orderItemId, quantity } = line as { orderItemId?: unknown; quantity?: unknown };
+      if (typeof orderItemId !== 'string' || typeof quantity !== 'number' || !Number.isFinite(quantity)) {
+        continue;
+      }
+      const qty = Math.trunc(quantity);
+      if (qty <= 0) {
+        continue;
+      }
+      requested.set(orderItemId, (requested.get(orderItemId) ?? 0) + qty);
+    }
+
+    const perVariant = new Map<string, number>();
+    if (requested.size === 0) {
+      return perVariant;
+    }
+
+    const orderItems = await tx.orderItem.findMany({
+      where: { id: { in: [...requested.keys()] } },
+      select: { id: true, variantId: true, quantity: true }
+    });
+
+    for (const orderItem of orderItems) {
+      const capped = Math.min(requested.get(orderItem.id) ?? 0, orderItem.quantity);
+      if (capped <= 0) {
+        continue;
+      }
+      perVariant.set(orderItem.variantId, (perVariant.get(orderItem.variantId) ?? 0) + capped);
+    }
+
+    return perVariant;
+  }
+
+  /** Best-effort human label for the acting admin, denormalised into the stock ledger. */
+  private async resolveAdminActorLabel(adminUserId: string): Promise<string> {
+    try {
+      const admin = await this.fastify.prisma.user?.findUnique({
+        where: { id: adminUserId },
+        select: { email: true }
+      });
+      if (admin?.email) {
+        return admin.email;
+      }
+    } catch (error) {
+      this.fastify.log?.warn({ err: error, adminUserId }, 'Failed to resolve admin label for stock ledger');
+    }
+    return `admin:${adminUserId}`;
+  }
+
+  /**
+   * Price a return request's `items` JSON into the amount of money that must go back.
+   *
+   * Rule (stated once, here, because every caller must mean the same thing by it):
+   *   refund = Σ(orderItem.unitPrice × returnedQty)  −  that value's pro-rata share of the
+   *            order-level `discountAmount`,  and never any part of `shippingCharge`.
+   *
+   * - **Returned lines only.** A return is line-level and partial, so the whole order's total
+   *   is the wrong number. Quantities are clamped to the quantity actually ordered.
+   * - **Tax rides along.** This codebase stores GST *inclusive* in `unitPrice` (there is no
+   *   separate tax column on Order or OrderItem — `total = subtotal + shippingCharge −
+   *   discountAmount`), so the tax on a returned line is refunded automatically and in
+   *   exactly the proportion it was charged. Nothing extra to apportion.
+   * - **Discount is apportioned, not ignored.** The customer paid the discounted price, so
+   *   refunding the undiscounted line value would hand back more than was ever collected.
+   *   The share is `round(grossReturned × discountAmount / subtotal)` against the ORDER's
+   *   own pre-edit subtotal, which is the base the discount was computed on.
+   * - **Shipping is never refunded on a return.** Delivery was performed and paid for; a
+   *   return is not a cancellation. (A cancellation, which does refund shipping, is the
+   *   separate `cancelMyOrder` / `adminCancelOrder` path.)
+   * - **Never over-refund.** The result is clamped to the payment's remaining refundable
+   *   balance; the refunds worker clamps again atomically, so under-refunding leaves a
+   *   visible owed balance while over-refunding is impossible.
+   */
+  private resolveReturnRefundAmountPaise(
+    rawItems: unknown,
+    order: {
+      subtotal: number;
+      discountAmount: number;
+      items: Array<{ id: string; quantity: number; unitPrice: number }>;
+    }
+  ): number {
+    const lines = Array.isArray(rawItems) ? rawItems : [];
+    const requested = new Map<string, number>();
+    for (const line of lines) {
+      if (!line || typeof line !== 'object') {
+        continue;
+      }
+      const { orderItemId, quantity } = line as { orderItemId?: unknown; quantity?: unknown };
+      if (typeof orderItemId !== 'string' || typeof quantity !== 'number' || !Number.isFinite(quantity)) {
+        continue;
+      }
+      const qty = Math.trunc(quantity);
+      if (qty <= 0) {
+        continue;
+      }
+      requested.set(orderItemId, (requested.get(orderItemId) ?? 0) + qty);
+    }
+
+    let grossReturnedPaise = 0;
+    const orderItems = Array.isArray(order.items) ? order.items : [];
+    for (const orderItem of orderItems) {
+      const capped = Math.min(requested.get(orderItem.id) ?? 0, orderItem.quantity);
+      if (capped <= 0) {
+        continue;
+      }
+      grossReturnedPaise += capped * orderItem.unitPrice;
+    }
+
+    if (grossReturnedPaise <= 0) {
+      return 0;
+    }
+
+    const discountShare =
+      order.discountAmount > 0 && order.subtotal > 0
+        ? Math.round((grossReturnedPaise * order.discountAmount) / order.subtotal)
+        : 0;
+
+    return Math.max(grossReturnedPaise - discountShare, 0);
+  }
+
   async adminUpdateReturnRequest(
     adminUserId: string,
     returnRequestId: string,
@@ -5327,21 +5551,239 @@ export class OrdersService {
       );
     }
 
-    const updated = (await this.fastify.prisma.returnRequest.update({
-      where: { id: returnRequestId },
-      data: {
-        status: input.status,
-        adminNote: input.adminNote
-          ? `${input.adminNote} [admin:${adminUserId}]`
-          : `Updated by admin [admin:${adminUserId}]`
-      }
-    })) as {
+    type UpdatedReturnRequest = {
       id: string;
       orderId: string;
       status: string;
       adminNote: string | null;
       updatedAt: Date;
     };
+
+    const adminNote = input.adminNote
+      ? `${input.adminNote} [admin:${adminUserId}]`
+      : `Updated by admin [admin:${adminUserId}]`;
+
+    // The goods are only back on the shelf at the restock stage, and only on a real
+    // transition into it — a no-op re-save of an already-REFUNDED return must not restock
+    // again (the ledger key would refuse it anyway, but there is no reason to try).
+    const shouldRestock =
+      input.status === OrdersService.RETURN_RESTOCK_STATUS && input.status !== returnRequest.status;
+
+    // --- Refund plan for the terminal REFUNDED step -------------------------------------
+    // PICKED_UP → REFUNDED is where the money goes back. Until core 0.6.1 this step only
+    // restocked the goods and emailed "refund processed", so the merchant kept the cash AND
+    // gave the stock back. The plan is computed on the SAME condition as the restock (a real
+    // transition only), so a no-op re-save of an already-REFUNDED return plans nothing.
+    type ReturnRefundPlan =
+      | { kind: 'PROVIDER'; amountPaise: number }
+      | { kind: 'MANUAL'; amountPaise: number; reason: string };
+    let refundPlan: ReturnRefundPlan | null = null;
+
+    if (shouldRestock) {
+      const orderForRefund = await this.fastify.prisma.order.findUnique({
+        where: { id: returnRequest.orderId },
+        select: {
+          id: true,
+          status: true,
+          paymentMode: true,
+          subtotal: true,
+          discountAmount: true,
+          items: { select: { id: true, quantity: true, unitPrice: true } },
+          payment: {
+            select: {
+              status: true,
+              providerPaymentId: true,
+              amount: true,
+              refundedAmountPaise: true,
+              refundPendingAmountPaise: true
+            }
+          }
+        }
+      });
+
+      if (orderForRefund) {
+        const amountPaise = this.resolveReturnRefundAmountPaise(returnRequest.items, orderForRefund);
+        const payment = orderForRefund.payment;
+        const refundable = payment
+          ? Math.max(payment.amount - payment.refundedAmountPaise - payment.refundPendingAmountPaise, 0)
+          : 0;
+        const providerRefundable = Boolean(
+          payment &&
+            payment.providerPaymentId &&
+            (payment.status === PaymentStatus.CAPTURED ||
+              payment.status === PaymentStatus.PARTIALLY_REFUNDED)
+        );
+
+        if (amountPaise <= 0) {
+          // The items JSON priced to nothing (empty, unmatched line ids, or a 100% discount).
+          // Never guess an amount — make it an admin task instead of a silent no-op.
+          refundPlan = {
+            kind: 'MANUAL',
+            amountPaise: 0,
+            reason:
+              'the returned lines could not be priced automatically — review the return and refund manually'
+          };
+        } else if (!providerRefundable) {
+          // COD (and any order whose payment was never captured through a provider) has no
+          // captured provider payment to reverse: `providerPaymentId` is null and every refund
+          // entry point rejects on it. A silent no-op is what caused this defect, so the
+          // outcome is instead an explicit, admin-visible "refund owed" recorded on the order
+          // timeline — and the customer is told a human will arrange it, not that money is
+          // already on its way.
+          refundPlan = {
+            kind: 'MANUAL',
+            amountPaise,
+            reason:
+              orderForRefund.paymentMode === 'COD'
+                ? 'collect-on-delivery order — there is no captured online payment to reverse'
+                : 'no captured provider payment is available to refund'
+          };
+        } else if (refundable <= 0) {
+          refundPlan = {
+            kind: 'MANUAL',
+            amountPaise,
+            reason: 'the payment has no refundable balance left'
+          };
+        } else {
+          refundPlan = { kind: 'PROVIDER', amountPaise: Math.min(amountPaise, refundable) };
+        }
+      }
+    }
+
+    let updated: UpdatedReturnRequest;
+
+    if (shouldRestock) {
+      const actorLabel = await this.resolveAdminActorLabel(adminUserId);
+      const fromStatus = returnRequest.status;
+      updated = await this.fastify.prisma.$transaction(async (tx) => {
+        // Compare-and-set the return status so two concurrent PATCHes cannot both run the
+        // restock side of this transition.
+        const claimed = await tx.returnRequest.updateMany({
+          where: { id: returnRequestId, status: fromStatus },
+          data: { status: input.status, adminNote }
+        });
+        if (claimed.count === 0) {
+          throw new AppError(ERROR_CODES.CONFLICT, 'Return request state changed concurrently', 409);
+        }
+
+        const perVariant = await this.resolveReturnRestockQuantities(tx, returnRequest.items);
+        const movements: StockMovementInput[] = [...perVariant.entries()].map(([variantId, quantity]) => ({
+          variantId,
+          delta: quantity,
+          type: 'RETURN',
+          idempotencyKey: buildStockIdempotencyKey('return', returnRequestId, variantId),
+          reason: `Restocked by return request ${returnRequestId}`,
+          actor: { type: 'ADMIN', adminUserId, label: actorLabel },
+          returnRequestId
+        }));
+
+        if (movements.length > 0) {
+          try {
+            await applyStockMovements(tx, movements);
+          } catch (stockError) {
+            if (stockError instanceof MissingInventoryRowError) {
+              throw new AppError(
+                ERROR_CODES.CONFLICT,
+                `Cannot restock returned variant ${stockError.variantId}: no inventory record exists`,
+                409
+              );
+            }
+            throw stockError;
+          }
+        }
+
+        // Audit the money decision on the ORDER's timeline, as every other refund path
+        // does, and in the same transaction as the status claim — so the record and the
+        // claim stand or fall together. A refund event is not a status change: from == to.
+        if (refundPlan && tx.orderStatusHistory) {
+          const orderNow = await tx.order?.findUnique({
+            where: { id: returnRequest.orderId },
+            select: { status: true }
+          });
+          const orderStatus = orderNow?.status ?? OrderStatus.DELIVERED;
+          await tx.orderStatusHistory.create({
+            data: {
+              orderId: returnRequest.orderId,
+              fromStatus: orderStatus,
+              toStatus: orderStatus,
+              triggeredBy: 'ADMIN',
+              note:
+                refundPlan.kind === 'PROVIDER'
+                  ? `Return refund requested for return request ${returnRequestId} (${refundPlan.amountPaise} paise) [admin:${adminUserId}]`
+                  : `${REFUND_NOTE.stillOwed} (${refundPlan.amountPaise} paise) for return request ${returnRequestId} — ${refundPlan.reason}. Refund the customer manually. [admin:${adminUserId}]`
+            }
+          });
+        }
+
+        return (await tx.returnRequest.findUniqueOrThrow({
+          where: { id: returnRequestId }
+        })) as unknown as UpdatedReturnRequest;
+      });
+
+      // Enqueued only after the claim has committed, so a rolled-back transition can never
+      // leave a refund job behind. The jobId is DETERMINISTIC in the return request id: a
+      // re-save, a double-click or a replayed request all map to the same job, and the
+      // refunds worker's atomic CAS gate is the final guarantee that the money leaves once.
+      if (refundPlan?.kind === 'PROVIDER') {
+        try {
+          await this.enqueueOutboxMessage(
+            'refunds',
+            'initiate-razorpay-refund',
+            {
+              orderId: returnRequest.orderId,
+              reason: `Refund for approved return request ${returnRequestId}`,
+              refundAmountPaise: refundPlan.amountPaise,
+              initiatedBy: 'ADMIN'
+            },
+            `initiate-razorpay-refund:return:${returnRequestId}`
+          );
+        } catch (error) {
+          await sendTechnicalFailureAlert({
+            prisma: this.fastify.prisma,
+            template: 'RefundInitiation',
+            channel: 'UNKNOWN',
+            recipient: returnRequest.orderId,
+            errorMessage: error instanceof Error ? error.message : 'Unknown refund enqueue error',
+            failureStage: 'QUEUE_ENQUEUE',
+            domain: 'orders',
+            component: 'return-request-refund-enqueue',
+            queueName: 'refunds',
+            jobName: 'initiate-razorpay-refund'
+          });
+          this.fastify.log.error(
+            {
+              returnRequestId,
+              orderId: returnRequest.orderId,
+              error: error instanceof Error ? error.message : 'Unknown refund enqueue error'
+            },
+            'Failed to enqueue return-request refund initiation job'
+          );
+        }
+      } else if (refundPlan) {
+        this.fastify.log.warn(
+          {
+            returnRequestId,
+            orderId: returnRequest.orderId,
+            amountPaise: refundPlan.amountPaise,
+            reason: refundPlan.reason
+          },
+          'Return marked REFUNDED but no automatic refund is possible — manual refund owed'
+        );
+      }
+
+      await this.invalidateProductsListCacheAfterCommit({
+        returnRequestId,
+        cause: 'return-restock'
+      });
+    } else {
+      updated = (await this.fastify.prisma.returnRequest.update({
+        where: { id: returnRequestId },
+        data: {
+          status: input.status,
+          adminNote
+        }
+      })) as UpdatedReturnRequest;
+    }
 
     // Notify the customer about the decision (real transitions only — not no-op re-saves).
     // Routed via `send-primary` so it honours the merchant's per-template channel toggles
@@ -5362,8 +5804,19 @@ export class OrdersService {
             APPROVED: 'approved — our team will arrange the pickup of your items',
             REJECTED: 'declined — please contact support if you have questions',
             PICKED_UP: 'items picked up — your refund follows once they are checked',
-            REFUNDED: 'refund processed — it may take 5-7 business days to reflect'
+            // Overwritten below for REFUNDED: the old fixed copy promised a refund on every
+            // path, including the ones where no money actually moves.
+            REFUNDED: 'return completed'
           };
+          // Tell the truth about what actually happened to the money. A provider refund is
+          // genuinely on its way; a COD / unpriceable return needs a human, and the customer
+          // must be told that rather than be left waiting 5-7 days for nothing.
+          if (input.status === OrdersService.RETURN_RESTOCK_STATUS) {
+            statusLines[input.status] =
+              refundPlan?.kind === 'PROVIDER'
+                ? 'refund approved and sent to your bank — it may take 5-7 business days to reflect'
+                : 'return accepted — our team will contact you shortly to arrange your refund';
+          }
           await this.fastify.queues.notifications.add(
             'send-primary',
             {
@@ -6008,11 +6461,15 @@ export class OrdersService {
    * @param adminUserId - The admin performing the update
    * @param orderId - The order UUID
    * @param updates - Array of { orderItemId, quantity } changes
+   * @param requestIdempotencyKey - The caller's HTTP `idempotency-key`, when it sent one.
+   *   It scopes the stock-movement keys so a retry of THIS edit is a no-op while a later,
+   *   genuinely different edit of the same line still moves stock.
    */
   async adminUpdateOrderItems(
     adminUserId: string,
     orderId: string,
-    updates: Array<{ orderItemId: string; quantity: number }>
+    updates: Array<{ orderItemId: string; quantity: number }>,
+    requestIdempotencyKey?: string | null
   ) {
     const order = await this.fastify.prisma.order.findUnique({
       where: { id: orderId },
@@ -6025,7 +6482,8 @@ export class OrdersService {
             unitPrice: true,
             totalPrice: true
           }
-        }
+        },
+        payment: { select: { id: true, status: true, amount: true } }
       }
     });
 
@@ -6037,6 +6495,38 @@ export class OrdersService {
       throw new AppError(
         ERROR_CODES.CONFLICT,
         `Cannot update items on an order with status ${order.status}. Only PENDING_PAYMENT or CONFIRMED orders can be modified.`,
+        409
+      );
+    }
+
+    // --- Captured-money gate (core 0.6.1) ------------------------------------------------
+    // `CONFIRMED` is reachable with the prepaid payment already CAPTURED for the OLD total.
+    // Rewriting `subtotal`/`total` there moved no money in either direction: a reduction
+    // silently kept the difference, an increase left the order under-collected, and because
+    // every downstream amount check compares against `payment.amount`, neither showed up
+    // anywhere. Editing lines is therefore refused once money has been captured.
+    //
+    // Why refuse rather than auto-refund the difference: an invoice has already been issued
+    // for the captured figure and this codebase has no credit notes, so an automatic partial
+    // refund would leave a legal record that disagrees with the money — trading a silent
+    // money bug for a silent invoice bug. Refusing produces no wrong refund at all, and the
+    // correct operation already exists and is well tested: cancel + refund (full or partial)
+    // and re-place. An increase has no top-up mechanism in the codebase at all.
+    //
+    // The gate is on CAPTURED MONEY, not on the status: a COD order sits at CONFIRMED with a
+    // payment row that is still CREATED, nothing has been collected, and the courier collects
+    // whatever `order.total` says at delivery. That edit stays allowed — it is the case an
+    // admin actually needs ("the customer wants one jar fewer, it hasn't shipped") — and the
+    // transaction below re-stamps `payment.amount` so the two can never drift apart.
+    const capturedStatuses: PaymentStatus[] = [
+      PaymentStatus.CAPTURED,
+      PaymentStatus.PARTIALLY_REFUNDED,
+      PaymentStatus.REFUNDED
+    ];
+    if (order.payment && capturedStatuses.includes(order.payment.status)) {
+      throw new AppError(
+        ERROR_CODES.ORDER_PAYMENT_CAPTURED,
+        'This order has already been paid, so its items can no longer be changed. Cancel the order and issue a refund (full or partial) instead, then place a corrected order.',
         409
       );
     }
@@ -6058,7 +6548,30 @@ export class OrdersService {
       }
     }
 
-    return this.fastify.prisma.$transaction(async (tx) => {
+    // Stock-movement scope for this edit. A line edit may legitimately repeat for the same
+    // order and variant, so `order-item:<orderId>` alone would silently swallow the second
+    // edit. The reference therefore carries an edit token: the caller's HTTP
+    // `idempotency-key` when one was sent (the admin UI reuses it on a retry and mints a
+    // fresh one per user action — exactly the semantics we need), otherwise a hash of the
+    // edit itself INCLUDING the pre-edit quantities. That fallback is self-correcting: a
+    // retry after a committed edit reads the new quantities, computes `delta === 0` and
+    // never reaches the ledger at all.
+    const editToken =
+      requestIdempotencyKey?.trim() ||
+      `auto:${createHash('sha256')
+        .update(
+          JSON.stringify(
+            itemsToUpdate
+              .map((item) => [item.id, item.quantity, updateMap.get(item.id)])
+              .sort((left, right) => String(left[0]).localeCompare(String(right[0])))
+          )
+        )
+        .digest('hex')
+        .slice(0, 32)}`;
+    const editReference = `${orderId}:${editToken}`;
+    const actorLabel = await this.resolveAdminActorLabel(adminUserId);
+
+    const result = await this.fastify.prisma.$transaction(async (tx) => {
       const updatedItems: Array<{
         id: string;
         quantity: number;
@@ -6071,30 +6584,36 @@ export class OrdersService {
         const delta = newQty - item.quantity;
 
         if (order.status === OrderStatus.CONFIRMED && delta !== 0) {
-          if (delta > 0) {
-            const decremented = await tx.inventory.updateMany({
-              where: {
+          // A larger line takes more stock off the shelf (negative movement) and a smaller
+          // line puts it back. Guard semantics are unchanged; the ledger row is the new part.
+          try {
+            await applyStockMovements(tx, [
+              {
                 variantId: item.variantId,
-                quantity: { gte: delta }
-              },
-              data: {
-                quantity: { decrement: delta }
+                delta: -delta,
+                type: 'ORDER_ITEM_EDIT',
+                idempotencyKey: buildStockIdempotencyKey('order-item', editReference, item.variantId),
+                reason: `Order ${orderId} line ${item.id} changed from ${item.quantity} to ${newQty} by admin`,
+                actor: { type: 'ADMIN', adminUserId, label: actorLabel },
+                orderId
               }
-            });
-            if (decremented.count === 0) {
+            ]);
+          } catch (stockError) {
+            if (stockError instanceof InsufficientStockError) {
               throw new AppError(
                 ERROR_CODES.INSUFFICIENT_STOCK,
                 `Insufficient stock for variant ${item.variantId}`,
                 422
               );
             }
-          } else {
-            await tx.inventory.updateMany({
-              where: { variantId: item.variantId },
-              data: {
-                quantity: { increment: Math.abs(delta) }
-              }
-            });
+            if (stockError instanceof MissingInventoryRowError) {
+              throw new AppError(
+                ERROR_CODES.INSUFFICIENT_STOCK,
+                `Insufficient stock for variant ${item.variantId}`,
+                422
+              );
+            }
+            throw stockError;
           }
         }
 
@@ -6118,13 +6637,25 @@ export class OrdersService {
         data: { subtotal: newSubtotal, total: newTotal }
       });
 
+      // Keep the amount still to be collected in step with the order. Reaching here means
+      // nothing has been captured (the gate above refused every captured state), so this is
+      // the figure the courier collects on a COD order or that a later prepaid checkout will
+      // charge — it must never be left at the pre-edit total. This is the invariant the
+      // defect broke: `order.total` and `payment.amount` can no longer silently disagree.
+      if (order.payment && newTotal !== order.payment.amount && tx.payment?.updateMany) {
+        await tx.payment.updateMany({
+          where: { id: order.payment.id, status: { notIn: capturedStatuses } },
+          data: { amount: newTotal }
+        });
+      }
+
       await tx.orderStatusHistory.create({
         data: {
           orderId,
           fromStatus: order.status,
           toStatus: order.status,
           triggeredBy: `admin:${adminUserId}`,
-          note: 'Items updated by admin'
+          note: `Items updated by admin — order total ${order.total} → ${newTotal} paise`
         }
       });
 
@@ -6140,6 +6671,12 @@ export class OrdersService {
         }))
       };
     });
+
+    if (order.status === OrderStatus.CONFIRMED) {
+      await this.invalidateProductsListCacheAfterCommit({ orderId, cause: 'admin-order-item-edit' });
+    }
+
+    return result;
   }
 
   /**
@@ -6323,37 +6860,73 @@ export class OrdersService {
         shipment.order.status !== nextOrderStatus &&
         canTransitionOrder(shipment.order.status, nextOrderStatus)
       ) {
-        await tx.order.update({
-          where: { id: shipment.order.id },
-          data: { status: nextOrderStatus }
-        });
-        await tx.orderStatusHistory.create({
-          data: {
+        // Claim the transition with the same compare-and-set the customer/admin cancel
+        // paths use. Two concurrent manual syncs both read `CONFIRMED` off the snapshot
+        // above; without this gate both would flip the order and both would run the
+        // cancel side-effects (double restore, double refund). Exactly one claim wins —
+        // the loser leaves the status alone and skips the side-effects, but still keeps
+        // the tracking events it just wrote rather than rolling the whole sync back.
+        let statusClaimed = true;
+        try {
+          await this.updateOrderStatusWithCas({
+            tx,
             orderId: shipment.order.id,
-            fromStatus: shipment.order.status,
-            toStatus: nextOrderStatus,
-            triggeredBy: 'SHIPPING_WEBHOOK',
-            note: `Manual sync from ${shipment.provider}: provider reports ${latestStatus}`
+            fromStatus: shipment.order.status as OrderStatus,
+            toStatus: nextOrderStatus
+          });
+        } catch (casError) {
+          if (casError instanceof AppError && casError.code === ERROR_CODES.CONFLICT) {
+            statusClaimed = false;
+            this.fastify.log?.warn(
+              {
+                shipmentId: shipment.id,
+                orderId: shipment.order.id,
+                fromStatus: shipment.order.status,
+                toStatus: nextOrderStatus
+              },
+              'courier sync lost the order-status race; skipping duplicate cancel side-effects'
+            );
+          } else {
+            throw casError;
           }
-        });
+        }
+
+        if (statusClaimed) {
+          await tx.orderStatusHistory.create({
+            data: {
+              orderId: shipment.order.id,
+              fromStatus: shipment.order.status,
+              toStatus: nextOrderStatus,
+              triggeredBy: 'SHIPPING_WEBHOOK',
+              note: `Manual sync from ${shipment.provider}: provider reports ${latestStatus}`
+            }
+          });
+        }
 
         // Courier-driven cancellation surfaced via manual sync: run the SAME
         // side-effects as the webhook/poll paths — restore inventory, release
         // coupon usage, refund captured prepaid. Without this, a sync-detected
         // cancel flipped the order silently and stranded the customer's money.
-        if (nextOrderStatus === OrderStatus.CANCELLED) {
+        if (statusClaimed && nextOrderStatus === OrderStatus.CANCELLED) {
           if (
             shipment.order.status === OrderStatus.CONFIRMED ||
             shipment.order.status === OrderStatus.PROCESSING ||
             shipment.order.status === OrderStatus.SHIPPED ||
             shipment.order.status === OrderStatus.OUT_FOR_DELIVERY
           ) {
-            await restoreOrderInventoryOnCancel(tx, {
-              id: shipment.order.id,
-              paymentMode: shipment.order.paymentMode,
-              items: shipment.order.items,
-              statusHistory: shipment.order.statusHistory
-            });
+            await restoreOrderInventoryOnCancel(
+              tx,
+              {
+                id: shipment.order.id,
+                paymentMode: shipment.order.paymentMode,
+                items: shipment.order.items,
+                statusHistory: shipment.order.statusHistory
+              },
+              {
+                actor: { type: 'SYSTEM', label: `courier-sync:${shipment.provider}` },
+                reason: `Restocked by courier-reported cancellation of order ${shipment.order.id}`
+              }
+            );
             await releaseCouponUsageForOrder(tx, shipment.order.id);
           }
         }

@@ -211,7 +211,14 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
     async (request) => {
       const user = getCurrentUser(request);
       const params = request.params as { id: string };
-      return ordersService.cancelMyOrder(user.sub, params.id, request.body as CancelOrderInput | undefined);
+      // Customer cancel takes a reason only — never an amount. `cancelMyOrderSchema`'s
+      // `additionalProperties: false` already rejects anything else, and the narrow cast
+      // keeps the service from ever seeing a `refundAmountPaise` again.
+      return ordersService.cancelMyOrder(
+        user.sub,
+        params.id,
+        request.body as { reason?: string } | undefined
+      );
     }
   );
 
@@ -686,7 +693,16 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
       const adminUser = getCurrentUser(request);
       const params = request.params as { id: string };
       const body = request.body as { updates: Array<{ orderItemId: string; quantity: number }> };
-      return ordersService.adminUpdateOrderItems(adminUser.sub, params.id, body.updates);
+      // The HTTP idempotency key (when the client sent one) scopes the stock-movement
+      // ledger keys so a retry of this exact edit cannot deduct twice.
+      const rawIdempotencyKey = request.headers['idempotency-key'];
+      const idempotencyKey = Array.isArray(rawIdempotencyKey) ? rawIdempotencyKey[0] : rawIdempotencyKey;
+      return ordersService.adminUpdateOrderItems(
+        adminUser.sub,
+        params.id,
+        body.updates,
+        idempotencyKey ?? null
+      );
     }
   );
 
