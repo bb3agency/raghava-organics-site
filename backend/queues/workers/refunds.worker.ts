@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { DelayedError, Worker, type ConnectionOptions, type Job } from 'bullmq';
-import { PaymentStatus, PrismaClient as RealPrismaClient } from '@prisma/client';
+import { OrderStatus, PaymentStatus, PrismaClient as RealPrismaClient } from '@prisma/client';
 import { createPaymentProvider } from '@modules/payments/payment-provider';
 import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
 import {
@@ -22,6 +22,14 @@ type InitiateRazorpayRefundJobData = {
   sourceStatus?: string;
   /** Slow auto-retry round (0 = first run). See refund-retry-policy.ts. */
   autoRetryRound?: number;
+  /**
+   * Pays a debt recorded in Payment.refundOwedPaise (return / admin refund on an order that
+   * was not cancelled). The gate then never reserves more than is still owed: part of the
+   * balance is NOT owed, so the balance alone cannot stop a late retry paying twice.
+   * A job for such an order WITHOUT this flag was queued before debts were recorded; the
+   * gate decides from the payment row what it may still pay.
+   */
+  recordedOwed?: boolean;
 };
 
 type RefundsWorkerDeps = {
@@ -43,6 +51,18 @@ type RefundOrphanCaptureJobData = {
 const DEFAULT_FAST_ATTEMPTS = 3;
 /** Mirrors REFUND_ORPHAN_CAPTURE_JOB in order-processing.worker.ts. */
 const REFUND_ORPHAN_CAPTURE_JOB = 'refund-orphan-capture';
+
+/**
+ * Thrown when the conditional reservation lost the race to a concurrent writer.
+ * It is NOT a provider rejection: the job is retried by BullMQ, and the retry
+ * re-reads the balance before deciding whether anything is still owed.
+ */
+export class RefundReservationConflictError extends Error {
+  constructor(paymentId: string) {
+    super(`Refund reservation for payment ${paymentId} lost a concurrent update; retrying.`);
+    this.name = 'RefundReservationConflictError';
+  }
+}
 
 function isRetryAttempt(job: Pick<Job, 'attemptsMade'>, round: number): boolean {
   return (job.attemptsMade ?? 0) > 0 || round > 0;
@@ -171,7 +191,7 @@ export function createRefundsWorker(
         return;
       }
 
-      const data = job.data as InitiateRazorpayRefundJobData;
+      let data = job.data as InitiateRazorpayRefundJobData;
       const actor = data.initiatedBy ?? 'SYSTEM';
       const round = data.autoRetryRound ?? 0;
 
@@ -206,37 +226,95 @@ export function createRefundsWorker(
           requestedAmount > 0 && requestedAmount <= existing.payment.amount
             ? requestedAmount
             : existing.payment.amount;
-        const refundAmountPaise = Math.min(normalizedRequestedAmount, refundableBalance);
+        const requestedBalance = Math.min(normalizedRequestedAmount, refundableBalance);
+        // Queued by a version that did not record debts (jobs can wait days between retries).
+        // Its amount may since have been paid another way, and nothing on the job says so.
+        const isUnrecordedRequest = !data.recordedOwed && existing.status !== OrderStatus.CANCELLED;
+        if (isUnrecordedRequest && requestedBalance > 0) {
+          const isFirstRefund =
+            existing.payment.refundedAmountPaise === 0 &&
+            existing.payment.refundPendingAmountPaise === 0 &&
+            !(existing.payment.refundOwedPaise > 0);
+          if (!isFirstRefund) {
+            return { unrecordedPaise: requestedBalance };
+          }
+        }
+        const owedBalance = data.recordedOwed
+          ? existing.payment.refundOwedPaise - existing.payment.refundPendingAmountPaise
+          : refundableBalance;
+        const refundAmountPaise = Math.min(requestedBalance, owedBalance);
         if (refundAmountPaise <= 0) {
           return null;
         }
 
+        // True conditional update: the amounts the decision above was computed
+        // from are part of the predicate, so a concurrent reserver (which has
+        // already incremented refundPendingAmountPaise, or a webhook that moved
+        // refundedAmountPaise) makes this match zero rows. Status alone is not
+        // enough — two jobs both reading `pending: 0` would both have won.
         const paymentResult = await tx.payment.updateMany({
           where: {
             id: existing.payment.id,
-            status: { in: [PaymentStatus.CAPTURED, PaymentStatus.PARTIALLY_REFUNDED] }
+            status: { in: [PaymentStatus.CAPTURED, PaymentStatus.PARTIALLY_REFUNDED] },
+            refundPendingAmountPaise: existing.payment.refundPendingAmountPaise,
+            refundedAmountPaise: existing.payment.refundedAmountPaise,
+            ...(data.recordedOwed || isUnrecordedRequest
+              ? { refundOwedPaise: existing.payment.refundOwedPaise }
+              : {})
           },
           data: {
             refundPendingAmountPaise: {
               increment: refundAmountPaise
-            }
+            },
+            // Nothing was refunded, in flight or owed, so this request is the only debt.
+            // Record it with the reservation: from here on it is capped like any other.
+            ...(isUnrecordedRequest
+              ? { refundOwedPaise: { increment: refundAmountPaise }, refundOwedSince: new Date(now()) }
+              : {})
           }
         });
 
         if (paymentResult.count === 0) {
-          return null;
+          // Someone else reserved against the same balance. Do NOT refund here:
+          // refuse and let BullMQ retry the whole job, which re-reads the fresh
+          // balance (and ends quietly if nothing is owed any more). Looping
+          // inside the handler would hold the gate transaction open against a
+          // row another writer is still mutating.
+          throw new RefundReservationConflictError(existing.payment.id);
         }
 
         return {
           paymentId: existing.payment.id,
           providerPaymentId: existing.payment.providerPaymentId,
           orderId: existing.id,
-          refundAmountPaise
+          refundAmountPaise,
+          isUnrecordedRequest
         };
       });
 
       if (!gate) {
         return;
+      }
+      if ('unrecordedPaise' in gate) {
+        // Paying could be a second payout and dropping it could lose a real one: a person decides.
+        await writeRefundNote(
+          data.orderId,
+          actor,
+          `${REFUND_NOTE.notSent} (${gate.unrecordedPaise} paise). It was requested before the last platform update, and another refund was made or requested on this order since. Check the payment in the Razorpay Dashboard. If the customer is still owed this money, refund it from the order page.`
+        );
+        alert(
+          job,
+          data,
+          `A refund of ${gate.unrecordedPaise} paise for order ${data.orderId}, requested before the last platform update (${data.reason}), was NOT sent: another refund was made or requested on this order since. Check the payment in the Razorpay Dashboard. If the customer is still owed this money, refund it from the order page.`,
+          true
+        );
+        return;
+      }
+      if (gate.isUnrecordedRequest) {
+        data = { ...data, recordedOwed: true };
+        // Best effort: the reservation is committed, so a Redis error must not stop the payout.
+        // Without the flag a retry sends nothing, and the debt stays listed as owed.
+        await job.updateData(data).catch(() => undefined);
       }
 
       // --- Phase 2: external provider call (after the reservation is committed) ---

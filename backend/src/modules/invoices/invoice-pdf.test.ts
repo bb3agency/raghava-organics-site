@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  deliveryTotalsRows,
   formatRegistrationLine,
   renderCreditNotePdfBuffer,
   renderInvoicePdfBuffer,
@@ -75,6 +76,22 @@ function invoicePayload(overrides: Partial<InvoicePdfPayload['seller']>): Invoic
     amountInWords: 'Nine Hundred Fifty Rupees Only'
   };
 }
+
+describe('delivery row in the totals', () => {
+  it('is absent for an order placed without delivery, in both billing modes', async () => {
+    const payload = { ...invoicePayload({}), shippingPaise: null };
+    expect(deliveryTotalsRows(payload, true)).toEqual([]);
+    expect(deliveryTotalsRows(payload, false)).toEqual([]);
+    const pdf = await renderInvoicePdfBuffer({ ...payload, gstBilling: true });
+    expect(pdf.subarray(0, 5).toString()).toBe('%PDF-');
+  });
+
+  it('is still printed at zero for a free-delivery order', () => {
+    expect(deliveryTotalsRows({ shippingPaise: 0 }, true)).toEqual([
+      { label: 'Delivery / Shipping (untaxed)', value: expect.stringContaining('0.00') }
+    ]);
+  });
+});
 
 describe('renderInvoicePdfBuffer GST billing modes', () => {
   it('renders a plain INVOICE (no tax columns) when gstBilling is false', async () => {
@@ -185,8 +202,16 @@ describe('brand logo in the header', () => {
       issuedAtIso: '2026-08-09T00:00:00.000Z',
       reason: 'Order cancelled',
       refundAmountPaise: 95000,
-      seller: { legalName: 'Test Store Pvt Ltd', gstin: '', fssai: '' },
-      buyer: { fullName: 'A Customer' },
+      seller: { legalName: 'Test Store Pvt Ltd', addressLine: 'Street 1', state: 'Telangana', gstin: '', fssai: '' },
+      buyer: { fullName: 'A Customer', addressLine: 'Street 2', state: 'Telangana', pincode: '500001' },
+      originalInvoiceIssuedAtIso: '2026-08-01T00:00:00.000Z',
+      amountInWords: 'Nine Hundred Fifty Rupees Only',
+      placeOfSupply: 'Telangana (36)',
+      gstBilling: false,
+      isInterState: false,
+      lines: [],
+      shippingPaise: 95000,
+      otherPaise: 0,
       storeDisplayName: 'Test Store',
       logo: { data: TINY_PNG, format: 'png' }
     });
@@ -204,8 +229,16 @@ describe('renderCreditNotePdfBuffer with optional registrations', () => {
       issuedAtIso: '2026-08-08T00:00:00.000Z',
       reason: 'Order cancelled',
       refundAmountPaise: 95000,
-      seller: { legalName: 'Test Store Pvt Ltd', gstin: '', fssai: '' },
-      buyer: { fullName: 'A Customer' }
+      seller: { legalName: 'Test Store Pvt Ltd', addressLine: 'Street 1', state: 'Telangana', gstin: '', fssai: '' },
+      buyer: { fullName: 'A Customer', addressLine: 'Street 2', state: 'Telangana', pincode: '500001' },
+      originalInvoiceIssuedAtIso: '2026-08-01T00:00:00.000Z',
+      amountInWords: 'Nine Hundred Fifty Rupees Only',
+      placeOfSupply: 'Telangana (36)',
+      gstBilling: false,
+      isInterState: false,
+      lines: [],
+      shippingPaise: 95000,
+      otherPaise: 0
     });
     expect(buffer.subarray(0, 5).toString()).toBe('%PDF-');
   });

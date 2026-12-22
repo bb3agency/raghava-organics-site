@@ -1,9 +1,11 @@
 import type { AdminPermission, ControlLayer } from './admin-permissions';
+import type { OpsPermissionScope } from './ops-permissions';
 
 export type EndpointPolicy = {
   method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
   path: string;
-  permission: AdminPermission;
+  /** `/ops/*` routes use the ops console's own permissions; merchant admins cannot hold them. */
+  permission: AdminPermission | OpsPermissionScope;
   layer: ControlLayer;
 };
 
@@ -52,6 +54,7 @@ export const ADMIN_ENDPOINT_POLICY_REGISTRY: readonly EndpointPolicy[] = [
   { method: 'GET', path: '/api/v1/admin/orders/export', permission: 'orders:export', layer: 'A' },
   { method: 'GET', path: '/api/v1/admin/orders/:id', permission: 'orders:read', layer: 'A' },
   { method: 'GET', path: '/api/v1/admin/orders/:id/invoice.pdf', permission: 'orders:read', layer: 'A' },
+  { method: 'GET', path: '/api/v1/admin/orders/:id/credit-notes/:creditNoteNumber/pdf', permission: 'orders:read', layer: 'A' },
   { method: 'PATCH', path: '/api/v1/admin/orders/:id/status', permission: 'orders:write', layer: 'A' },
   { method: 'PATCH', path: '/api/v1/admin/orders/:id/items', permission: 'orders:write', layer: 'A' },
   { method: 'GET', path: '/api/v1/admin/orders/:id/timeline', permission: 'orders:read', layer: 'A' },
@@ -61,6 +64,7 @@ export const ADMIN_ENDPOINT_POLICY_REGISTRY: readonly EndpointPolicy[] = [
   { method: 'POST', path: '/api/v1/admin/orders/:id/print-label', permission: 'orders:read', layer: 'A' },
   { method: 'POST', path: '/api/v1/admin/orders/:id/cancel', permission: 'orders:refund', layer: 'B' },
   { method: 'POST', path: '/api/v1/admin/orders/:id/refund/retry', permission: 'orders:refund', layer: 'B' },
+  { method: 'POST', path: '/api/v1/admin/orders/:id/refund/manual', permission: 'orders:refund', layer: 'B' },
   { method: 'POST', path: '/api/v1/admin/orders/:id/notifications/retrigger', permission: 'orders:notify', layer: 'A' },
   { method: 'GET', path: '/api/v1/admin/return-requests', permission: 'orders:read', layer: 'A' },
   { method: 'GET', path: '/api/v1/admin/return-requests/:id', permission: 'orders:read', layer: 'A' },
@@ -92,6 +96,8 @@ export const ADMIN_ENDPOINT_POLICY_REGISTRY: readonly EndpointPolicy[] = [
   { method: 'DELETE', path: '/api/v1/admin/categories/:id/permanent', permission: 'categories:write', layer: 'A' },
   { method: 'GET', path: '/api/v1/ops/queues', permission: 'ops:read', layer: 'C' },
   { method: 'GET', path: '/api/v1/ops/queues/dlq/summary', permission: 'ops:read', layer: 'C' },
+  { method: 'GET', path: '/api/v1/ops/queues/dlq/entries', permission: 'ops:read', layer: 'C' },
+  { method: 'POST', path: '/api/v1/ops/queues/dlq/entries/:id/replay', permission: 'ops:write', layer: 'C' },
   { method: 'GET', path: '/api/v1/admin/reviews/summary', permission: 'reviews:read', layer: 'A' },
   { method: 'GET', path: '/api/v1/admin/reviews', permission: 'reviews:read', layer: 'A' },
   { method: 'PATCH', path: '/api/v1/admin/reviews/:id/moderate', permission: 'reviews:moderate', layer: 'A' },
@@ -136,6 +142,8 @@ export const ADMIN_ENDPOINT_POLICY_REGISTRY: readonly EndpointPolicy[] = [
   { method: 'GET', path: '/api/v1/ops/overview', permission: 'ops:read', layer: 'C' },
   { method: 'GET', path: '/api/v1/ops/load-shed', permission: 'ops:read', layer: 'C' },
   { method: 'POST', path: '/api/v1/ops/load-shed', permission: 'ops:write', layer: 'C' },
+  { method: 'GET', path: '/api/v1/ops/delivery-mode', permission: 'ops:read', layer: 'C' },
+  { method: 'POST', path: '/api/v1/ops/delivery-mode', permission: 'ops:write', layer: 'C' },
   { method: 'GET', path: '/api/v1/ops/config/overview', permission: 'ops:read', layer: 'C' },
   { method: 'POST', path: '/api/v1/ops/config/validate', permission: 'ops:read', layer: 'C' },
   { method: 'GET', path: '/api/v1/ops/config/stored', permission: 'ops:read', layer: 'C' },
@@ -153,7 +161,9 @@ export const ADMIN_ENDPOINT_POLICY_REGISTRY: readonly EndpointPolicy[] = [
   { method: 'POST', path: '/api/v1/ops/users/:opsUserId/deactivate', permission: 'ops:write', layer: 'C' },
   { method: 'GET', path: '/api/v1/ops/admin-users', permission: 'ops:read', layer: 'C' },
   { method: 'POST', path: '/api/v1/ops/admin-users/:adminUserId/deactivate', permission: 'ops:write', layer: 'C' },
+  { method: 'POST', path: '/api/v1/ops/admin-users/:adminUserId/permissions', permission: 'ops:write', layer: 'C' },
   { method: 'GET', path: '/api/v1/ops/audit/logs', permission: 'ops:read', layer: 'C' },
+  { method: 'GET', path: '/api/v1/ops/audit/verify', permission: 'ops:read', layer: 'C' },
   { method: 'POST', path: '/api/v1/ops/auth/logout', permission: 'ops:read', layer: 'C' },
   { method: 'POST', path: '/api/v1/ops/system/restart', permission: 'ops:write', layer: 'C' }
 ];

@@ -1,5 +1,6 @@
 import { FastifyInstance } from 'fastify';
 import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
+import { isDeliveryEnabled } from '@common/reliability/delivery-mode';
 import { featureFlags } from '@config/feature-flags';
 import { resolveNotificationRuntimeConfig } from '@common/notifications/notification-runtime-config';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
@@ -93,8 +94,9 @@ export class SettingsService {
         otpWhatsappEnabled,
         smsProvider: smsProvisioned ? smsProvider : null
       };
-    } catch {
-      // If runtime config resolution fails (e.g. DB not reachable), assume unprovisioned
+    } catch (err) {
+      // Shown as "not set up", which is wrong when the read itself failed, so leave a trace.
+      this.fastify.log.error({ err }, 'Could not read the notification settings; reporting every channel as not set up');
       return {
         emailProvisioned: false,
         smsProvisioned: false,
@@ -700,6 +702,7 @@ export class SettingsService {
    * Never exposes sensitive fields (GSTIN, contact details, notification keys).
    */
   async getPublicStoreConfig(): Promise<{
+    deliveryEnabled: boolean;
     isCodEnabled: boolean;
     minOrderValuePaise: number;
     mobileOtpSignupEnabled: boolean;
@@ -718,7 +721,7 @@ export class SettingsService {
     instagramUrl: string | null;
     authChallenge: { required: boolean; provider: 'turnstile'; siteKey: string | null };
   }> {
-    const [settings, couponsEnabled] = await Promise.all([
+    const [settings, couponsEnabled, deliveryEnabled] = await Promise.all([
       this.fastify.prisma.storeSettings.findUnique({
         where: { singletonKey: SettingsService.singletonKey },
         select: {
@@ -744,16 +747,20 @@ export class SettingsService {
           instagramUrl: true
         }
       }),
-      isStorefrontCouponsEnabled(this.fastify.prisma)
+      isStorefrontCouponsEnabled(this.fastify.prisma),
+      isDeliveryEnabled(this.fastify.prisma, this.fastify.log)
     ]);
     return {
-      isCodEnabled: settings?.isCodEnabled ?? false,
+      // Ops delivery switch. While it is off, COD and customer returns are off too, whatever
+      // the merchant toggles say: neither can ever complete for an order without delivery.
+      deliveryEnabled,
+      isCodEnabled: deliveryEnabled && (settings?.isCodEnabled ?? false),
       minOrderValuePaise: settings?.minOrderValuePaise ?? 0,
       mobileOtpSignupEnabled: settings?.mobileOtpSignupEnabled ?? false,
       couponsEnabled,
       reviewsEnabled: settings?.reviewsEnabled ?? false,
       galleryEnabled: settings?.galleryEnabled ?? false,
-      returnsEnabled: settings?.returnsEnabled ?? true,
+      returnsEnabled: deliveryEnabled && (settings?.returnsEnabled ?? true),
       wishlistEnabled: featureFlags.wishlist,
       // Merchant toggle (Admin → Settings) wins once set; else inherit the env default.
       gstInvoicingEnabled:

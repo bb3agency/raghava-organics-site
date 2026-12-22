@@ -12,9 +12,11 @@ import { loadShedGuard } from '@common/reliability/load-shed.guard';
 import { hasAdminPermission } from '@common/auth/admin-permissions';
 import {
   adminCancelOrderSchema,
+  adminRecordManualRefundSchema,
   adminRetryRefundSchema,
   adminExportOrdersCsvSchema,
   adminGetInvoicePdfSchema,
+  adminGetCreditNotePdfSchema,
   adminGetOrderByIdSchema,
   adminListOrdersSchema,
   adminOrderBoardSchema,
@@ -39,6 +41,7 @@ import {
   cancelMyOrderSchema,
   createOrderSchema,
   getMyInvoicePdfSchema,
+  getMyCreditNotePdfSchema,
   getMyOrderByIdSchema,
   initiatePaymentSchema,
   paymentWebhookSchema,
@@ -50,7 +53,7 @@ import {
 } from './orders.schemas';
 import { CheckoutRiskService } from './checkout-risk.service';
 import { OrdersService } from './orders.service';
-import { CancelOrderInput, ReturnRequestStatus } from './orders.types';
+import { CancelOrderInput, RecordManualRefundInput, ReturnRequestStatus } from './orders.types';
 import {
   isIpAllowlisted,
   isProductionWithoutAllowlist,
@@ -134,12 +137,18 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
     );
   }
   if (isProductionWithoutAllowlist(shippingWebhookAllowlistRules)) {
+    // An empty allowlist is DISABLED, not deny-all: every source IP reaches the route. The only
+    // thing standing between the internet and order/payment state is the provider webhook token,
+    // which processShippingWebhook now requires (fail closed). Do not describe the allowlist as a
+    // compensating control for a missing token — that claim was false and is what made the
+    // accept-all token path look safe.
     fastify.log.warn(
       {
         envKey: webhookAllowlistEnvKeyForProvider('Shipping'),
-        remediation: 'Set SHIPPING_WEBHOOK_ALLOWLIST_CIDR via Ops UI before go-live'
+        remediation:
+          'Set SHIPPING_WEBHOOK_ALLOWLIST_CIDR via Ops UI before go-live, AND configure DELHIVERY_WEBHOOK_TOKEN / SHIPROCKET_WEBHOOK_TOKEN — without a token every courier callback is rejected with 401'
       },
-      'Shipping webhook IP allowlist is empty — provider token/signature checks still apply'
+      'Shipping webhook IP allowlist is empty (disabled) — all source IPs reach the route; the provider webhook token is the only authentication'
     );
   }
 
@@ -199,6 +208,23 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
     }
   );
 
+  fastify.get(
+    '/api/v1/orders/:id/credit-notes/:creditNoteNumber/pdf',
+    {
+      schema: getMyCreditNotePdfSchema,
+      preHandler: customerGuard
+    },
+    async (request, reply) => {
+      const user = getCurrentUser(request);
+      const params = request.params as { id: string; creditNoteNumber: string };
+      const content = await ordersService.getMyCreditNotePdf(user.sub, params.id, params.creditNoteNumber);
+      reply.header('content-type', 'application/pdf');
+      reply.header('content-disposition', `attachment; filename="${params.creditNoteNumber}.pdf"`);
+      reply.header('cache-control', 'private, no-store');
+      return reply.send(content);
+    }
+  );
+
   fastify.post(
     '/api/v1/orders/:id/cancel',
     {
@@ -211,7 +237,14 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
     async (request) => {
       const user = getCurrentUser(request);
       const params = request.params as { id: string };
-      return ordersService.cancelMyOrder(user.sub, params.id, request.body as CancelOrderInput | undefined);
+      // Customer cancel takes a reason only — never an amount. `cancelMyOrderSchema`'s
+      // `additionalProperties: false` already rejects anything else, and the narrow cast
+      // keeps the service from ever seeing a `refundAmountPaise` again.
+      return ordersService.cancelMyOrder(
+        user.sub,
+        params.id,
+        request.body as { reason?: string } | undefined
+      );
     }
   );
 
@@ -410,6 +443,25 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
     }
   );
 
+  fastify.get(
+    '/api/v1/admin/orders/:id/credit-notes/:creditNoteNumber/pdf',
+    {
+      schema: adminGetCreditNotePdfSchema,
+      preHandler: [...adminGuard, adminPermissionGuard('orders:read')],
+      config: {
+        rateLimit: routeRateLimitProfiles.adminRead
+      }
+    },
+    async (request, reply) => {
+      const params = request.params as { id: string; creditNoteNumber: string };
+      const content = await ordersService.adminGetCreditNotePdf(params.id, params.creditNoteNumber);
+      reply.header('content-type', 'application/pdf');
+      reply.header('content-disposition', `attachment; filename="${params.creditNoteNumber}.pdf"`);
+      reply.header('cache-control', 'private, no-store');
+      return reply.send(content);
+    }
+  );
+
   fastify.patch(
     '/api/v1/admin/orders/:id/status',
     {
@@ -490,6 +542,33 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
       const adminUser = getCurrentUser(request);
       const params = request.params as { id: string };
       return ordersService.adminRetryRefund(params.id, adminUser.sub);
+    }
+  );
+
+  fastify.post(
+    '/api/v1/admin/orders/:id/refund/manual',
+    {
+      schema: adminRecordManualRefundSchema,
+      preHandler: [...adminGuard, adminPermissionGuard('orders:refund'), loadShedGuard, idempotencyPreHandler],
+      config: {
+        rateLimit: routeRateLimitProfiles.adminWrite
+      }
+    },
+    async (request) => {
+      const adminUser = getCurrentUser(request);
+      const params = request.params as { id: string };
+      // Optional on other admin writes; here a repeat without one would record money twice.
+      const header = request.headers['idempotency-key'];
+      const requestKey = (Array.isArray(header) ? header[0] : header)?.trim();
+      if (!requestKey) {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Idempotency-Key header is required', 400);
+      }
+      return ordersService.adminRecordManualRefund(
+        params.id,
+        adminUser.sub,
+        request.body as RecordManualRefundInput,
+        requestKey
+      );
     }
   );
 
@@ -686,7 +765,16 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
       const adminUser = getCurrentUser(request);
       const params = request.params as { id: string };
       const body = request.body as { updates: Array<{ orderItemId: string; quantity: number }> };
-      return ordersService.adminUpdateOrderItems(adminUser.sub, params.id, body.updates);
+      // The HTTP idempotency key (when the client sent one) scopes the stock-movement
+      // ledger keys so a retry of this exact edit cannot deduct twice.
+      const rawIdempotencyKey = request.headers['idempotency-key'];
+      const idempotencyKey = Array.isArray(rawIdempotencyKey) ? rawIdempotencyKey[0] : rawIdempotencyKey;
+      return ordersService.adminUpdateOrderItems(
+        adminUser.sub,
+        params.id,
+        body.updates,
+        idempotencyKey ?? null
+      );
     }
   );
 

@@ -314,6 +314,16 @@ export const adminGetInvoicePdfSchema = {
   }
 } as const;
 
+const creditNotePdfParams = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['id', 'creditNoteNumber'],
+  properties: {
+    id: { type: 'string', maxLength: 64 },
+    creditNoteNumber: { type: 'string', pattern: '^[A-Za-z0-9-]{1,40}$' }
+  }
+} as const;
+
 const emptyQuerystringSchema = {
   type: 'object',
   additionalProperties: false,
@@ -375,6 +385,8 @@ const orderListItemSchema = {
     shipBlockReason: { anyOf: [{ type: 'string', maxLength: 240 }, { type: 'null' }] },
     // Merchant-fulfilled local delivery (selectedShippingProvider = LOCAL) — no courier involved.
     isLocalDelivery: { type: 'boolean' },
+    // false = placed while the ops delivery switch was off; hide everything about shipping.
+    deliveryEnabled: { type: 'boolean' },
     shippingMode: { type: 'string', enum: ['MANUAL'], maxLength: 10 }
   }
 } as const;
@@ -398,11 +410,13 @@ const orderStatusHistoryItemSchema = {
 const creditNoteItemSchema = {
   type: 'object',
   additionalProperties: false,
-  required: ['creditNoteNumber', 'originalInvoiceNumber', 'reason'],
+  required: ['creditNoteNumber', 'originalInvoiceNumber', 'reason', 'amountPaise', 'issuedAt'],
   properties: {
     creditNoteNumber: { type: 'string', maxLength: 120 },
     originalInvoiceNumber: { type: 'string', maxLength: 120 },
-    reason: { type: 'string', maxLength: 500 }
+    reason: { type: 'string', maxLength: 500 },
+    amountPaise: { type: 'integer', minimum: 0 },
+    issuedAt: { type: 'string', maxLength: 64 }
   }
 } as const;
 
@@ -523,6 +537,8 @@ const adminOrderDetailSchema = {
     shipmentBookingError: { anyOf: [{ type: 'string', maxLength: 1000 }, { type: 'null' }] },
     shipmentBookingFailedAt: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
     isLocalDelivery: { type: 'boolean' },
+    // false = placed while the ops delivery switch was off; hide everything about shipping.
+    deliveryEnabled: { type: 'boolean' },
     shippingMode: { type: 'string', enum: ['MANUAL'], maxLength: 10 },
     notes: { anyOf: [{ type: 'string', maxLength: 2000 }, { type: 'null' }] },
     createdAt: { type: 'string', maxLength: 64 },
@@ -568,9 +584,10 @@ const adminOrderDetailSchema = {
         {
           type: 'object',
           additionalProperties: false,
-          required: ['amountPaise', 'autoRetrying', 'lastError', 'lastFailedAt'],
+          required: ['amountPaise', 'channel', 'autoRetrying', 'lastError', 'lastFailedAt'],
           properties: {
             amountPaise: { type: 'integer', minimum: 0, maximum: 1000000000 },
+            channel: { type: 'string', enum: ['GATEWAY', 'MANUAL'] },
             autoRetrying: { type: 'boolean' },
             lastError: { anyOf: [{ type: 'string', maxLength: 2000 }, { type: 'null' }] },
             lastFailedAt: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] }
@@ -780,7 +797,8 @@ export const adminListOrdersSchema = {
       search: { type: 'string', maxLength: 100 },
       paymentMode: { type: 'string', enum: ['PREPAID', 'COD'], maxLength: 10 },
       sort: { type: 'string', enum: ['newest', 'oldest'], maxLength: 10 },
-      refund: { type: 'string', enum: ['owed'], maxLength: 10 }
+      refund: { type: 'string', enum: ['owed'], maxLength: 10 },
+      deliveryEnabled: { type: 'boolean' }
     }
   },
   response: {
@@ -818,7 +836,9 @@ export const adminExportOrdersCsvSchema = {
       to: { type: 'string', format: 'date-time', maxLength: 64 },
       status: { type: 'string', enum: orderStatusValues, maxLength: 40 },
       search: { type: 'string', maxLength: 100 },
-      paymentMode: { type: 'string', enum: ['PREPAID', 'COD'], maxLength: 10 }
+      paymentMode: { type: 'string', enum: ['PREPAID', 'COD'], maxLength: 10 },
+      refund: { type: 'string', enum: ['owed'], maxLength: 10 },
+      deliveryEnabled: { type: 'boolean' }
     }
   },
   response: {
@@ -951,6 +971,28 @@ export const getMyInvoicePdfSchema = {
   }
 } as const;
 
+export const getMyCreditNotePdfSchema = {
+  params: creditNotePdfParams,
+  querystring: emptyQuerystringSchema,
+  response: {
+    200: {
+      type: 'string'
+    },
+    ...standardErrorResponses
+  }
+} as const;
+
+export const adminGetCreditNotePdfSchema = {
+  params: creditNotePdfParams,
+  querystring: emptyQuerystringSchema,
+  response: {
+    200: {
+      type: 'string'
+    },
+    ...standardAdminErrorResponses
+  }
+} as const;
+
 export const cancelMyOrderSchema = {
   params: {
     type: 'object',
@@ -961,12 +1003,19 @@ export const cancelMyOrderSchema = {
     }
   },
   querystring: emptyQuerystringSchema,
+  // `refundAmountPaise` is deliberately ABSENT (removed in core 0.6.1). It used to be
+  // accepted here, and the service only capped it upward, so `{"refundAmountPaise": 1}`
+  // fully cancelled the order — status CANCELLED, inventory restored, coupon released,
+  // shipment cancellation queued — while refunding one paisa and leaving the rest as an
+  // "owed" refund for someone to chase by hand. Deciding a PARTIAL refund amount is an
+  // admin decision and lives only on `adminCancelOrderSchema` /
+  // `adminUpdateOrderStatusSchema`. A customer cancel always refunds the full refundable
+  // balance. With `additionalProperties: false`, sending the field is now a 400.
   body: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      reason: { type: 'string', maxLength: 500 },
-      refundAmountPaise: { type: 'integer', minimum: 1, maximum: 1000000000 }
+      reason: { type: 'string', maxLength: 500 }
     }
   },
   response: {
@@ -1239,6 +1288,32 @@ export const adminCancelOrderSchema = {
   }
 } as const;
 
+export const adminRecordManualRefundSchema = {
+  params: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['id'],
+    properties: {
+      id: { type: 'string', maxLength: 64 }
+    }
+  },
+  querystring: emptyQuerystringSchema,
+  body: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['amountPaise', 'method', 'reference'],
+    properties: {
+      amountPaise: { type: 'integer', minimum: 1, maximum: 1000000000 },
+      method: { type: 'string', enum: ['CASH', 'UPI', 'BANK_TRANSFER', 'OTHER'] },
+      reference: { type: 'string', minLength: 1, maxLength: 120, pattern: '\\S' }
+    }
+  },
+  response: {
+    200: adminOrderDetailSchema,
+    ...standardAdminErrorResponses
+  }
+} as const;
+
 export const adminRetryRefundSchema = {
   params: {
     type: 'object',
@@ -1391,6 +1466,8 @@ const boardOrderItemSchema = {
     shipBlockReason: { anyOf: [{ type: 'string', maxLength: 240 }, { type: 'null' }] },
     // Merchant-fulfilled local delivery (selectedShippingProvider = LOCAL) — no courier involved.
     isLocalDelivery: { type: 'boolean' },
+    // false = placed while the ops delivery switch was off; hide everything about shipping.
+    deliveryEnabled: { type: 'boolean' },
     shippingMode: { type: 'string', enum: ['MANUAL'], maxLength: 10 }
   }
 } as const;
