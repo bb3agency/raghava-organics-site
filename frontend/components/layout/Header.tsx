@@ -77,7 +77,8 @@ export function Header({ categories, minOrderValuePaise = 0 }: HeaderProps) {
         <div className="flex items-center gap-2 sm:gap-4 lg:gap-6">
           {contactPhone ? (
             <>
-              <div className="hidden items-center gap-3 lg:flex">
+              {/* From xl only: at tablet width it pushes "Your Cart" into the screen edge. The number is in the footer too. */}
+              <div className="hidden items-center gap-3 xl:flex">
                 <div className="flex size-11 items-center justify-center rounded-full bg-[#eff5ee] text-[#ec6e55]">
                   <Phone className="size-5" />
                 </div>
@@ -87,7 +88,7 @@ export function Header({ categories, minOrderValuePaise = 0 }: HeaderProps) {
                 </div>
               </div>
 
-              <div className="h-8 w-px bg-[#efe8e4] hidden lg:block" aria-hidden="true" />
+              <div className="h-8 w-px bg-[#efe8e4] hidden xl:block" aria-hidden="true" />
             </>
           ) : null}
           

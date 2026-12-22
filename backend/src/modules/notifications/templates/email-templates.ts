@@ -2,6 +2,9 @@ import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { render } from '@react-email/render';
 import {
+  AccountIdentifierChangedEmail,
+  StoreSetupIncompleteEmail,
+  type MissingStoreDetailRow,
   AdminInviteSetupEmail,
   CustomerOtpVerificationEmail,
   LowStockAlertEmail,
@@ -39,7 +42,9 @@ export const supportedEmailTemplates = [
   'LowStockAlert',
   'OtpVerification',
   'CustomerOtpVerification',
+  'AccountIdentifierChanged',
   'NotificationDeliveryFailure',
+  'StoreSetupIncomplete',
   'PasswordReset',
   'AdminInviteSetup',
   'OpsInviteSetup',
@@ -61,6 +66,15 @@ function escapeHtml(input: unknown): string {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
+}
+
+const textOr = (value: unknown, fallback: string): string => (typeof value === 'string' && value ? value : fallback);
+
+/** A date a customer can read, in the store's time zone. */
+function formatChangedAt(value: unknown): string {
+  const date = new Date(typeof value === 'string' ? value : Date.now());
+  if (Number.isNaN(date.getTime())) return textOr(value, 'just now');
+  return `${date.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })} (IST)`;
 }
 
 export async function renderNotificationEmail(template: string, data: Record<string, unknown>): Promise<RenderedEmail> {
@@ -195,6 +209,31 @@ export async function renderNotificationEmail(template: string, data: Record<str
         return {
           subject: `Your sign-in code for ${storeName}`,
           html: await render(CustomerOtpVerificationEmail(otp, storeName))
+        };
+      }
+    case 'AccountIdentifierChanged':
+      {
+        // Plain strings: React escapes them, and escaping twice shows "&#39;" to the reader.
+        const identifierLabel = textOr(data.identifierLabel, 'account details');
+        return {
+          subject: `Security alert: your ${identifierLabel} was changed`,
+          html: await render(
+            AccountIdentifierChangedEmail(
+              textOr(data.storeName, 'Our Store'),
+              identifierLabel,
+              formatChangedAt(data.changedAt)
+            )
+          )
+        };
+      }
+    case 'StoreSetupIncomplete':
+      {
+        // Plain strings: React escapes them, and escaping twice shows "&#39;" to the reader.
+        const storeName = textOr(data.clientName, 'Your store');
+        const missing = Array.isArray(data.missing) ? (data.missing as MissingStoreDetailRow[]) : [];
+        return {
+          subject: `[Action needed] ${storeName}: store details are missing`,
+          html: await render(StoreSetupIncompleteEmail(storeName, missing))
         };
       }
     case 'NotificationDeliveryFailure':
