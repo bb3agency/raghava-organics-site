@@ -12,9 +12,11 @@ import {
   type AdminOrderLineItem,
 } from "@/lib/admin-api";
 import { formatPaise } from "@/lib/admin-format";
+import { isDeliveryOrder } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
 import { toast } from "@/lib/toast";
-import { createIdempotencyKey } from "@/lib/idempotency";
+import { planOrderItemEdits } from "@/lib/order-item-edits";
+import { createRetryableAction } from "@/lib/retryable-action";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 
@@ -36,6 +38,7 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [saveAction] = useState(createRetryableAction);
 
   // Surface transient error/success as global toast popups instead of large in-panel banners.
   useEffect(() => {
@@ -76,16 +79,9 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
 
   async function saveItems() {
     if (!canWrite || !order || !canEditItems) return;
-    const updates = order.items
-      .map((item) => {
-        const quantity = Number(quantities[item.id]);
-        if (!Number.isFinite(quantity) || quantity < 1) return null;
-        if (quantity === item.quantity) return null;
-        return { orderItemId: item.id, quantity: Math.round(quantity) };
-      })
-      .filter(
-        (u): u is { orderItemId: string; quantity: number } => u !== null,
-      );
+    const { updates, errors } = planOrderItemEdits(order.items, quantities);
+    // Nothing is saved while any line is invalid; the messages are shown on the lines.
+    if (Object.keys(errors).length > 0) return;
 
     if (updates.length === 0) {
       setError("Change at least one line item quantity before saving.");
@@ -96,11 +92,13 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
     setError(null);
     setSuccess(null);
     try {
-      await api(`/admin/orders/${orderId}/items`, {
-        method: "PATCH",
-        idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify({ updates }),
-      });
+      await saveAction.run({ orderId, updates }, (idempotencyKey) =>
+        api(`/admin/orders/${orderId}/items`, {
+          method: "PATCH",
+          idempotencyKey,
+          body: JSON.stringify({ updates }),
+        }),
+      );
       setSuccess("Line items updated.");
       await load();
       onUpdated?.();
@@ -112,6 +110,7 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
     }
   }
 
+  const itemErrors = canEditItems && order ? planOrderItemEdits(order.items, quantities).errors : {};
   const dirty = order ? order.items.some((item) => (quantities[item.id] ?? "") !== String(item.quantity)) : false;
 
   return (
@@ -142,7 +141,13 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
               >
                 Discard
               </Button>
-              <Button type="button" size="lg" loading={saving} onClick={() => void saveItems()}>
+              <Button
+                type="button"
+                size="lg"
+                loading={saving}
+                disabled={Object.keys(itemErrors).length > 0}
+                onClick={() => void saveItems()}
+              >
                 Save changes
               </Button>
             </div>
@@ -165,6 +170,11 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
                   <p className="text-xs text-muted-foreground">
                     {item.variantName} · <span className="tabular">{item.sku}</span>
                   </p>
+                  {itemErrors[item.id] ? (
+                    <p id={`item-quantity-error-${item.id}`} role="alert" className="mt-1 text-xs text-destructive">
+                      {itemErrors[item.id]}
+                    </p>
+                  ) : null}
                 </div>
                 <div className="shrink-0">
                   {canEditItems ? (
@@ -173,7 +183,9 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
                       inputMode="numeric"
                       pattern="[0-9]*"
                       aria-label={`Quantity of ${item.productName} ${item.variantName}`}
-                      className="h-9 w-16 rounded-lg border border-input bg-card px-2 text-center text-sm tabular outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
+                      aria-invalid={Boolean(itemErrors[item.id])}
+                      aria-describedby={itemErrors[item.id] ? `item-quantity-error-${item.id}` : undefined}
+                      className="h-9 w-16 rounded-lg border border-input bg-card px-2 text-center text-sm tabular outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 aria-invalid:border-destructive"
                       value={quantities[item.id] ?? ""}
                       onChange={(e) => setQuantities({ ...quantities, [item.id]: e.target.value.replace(/[^0-9]/g, "") })}
                     />
@@ -199,10 +211,13 @@ export function AdminOrderItemsPanel({ orderId, onUpdated }: AdminOrderItemsPane
                 <dd className="tabular">−{formatPaise(order.discountAmount)}</dd>
               </div>
             ) : null}
-            <div className="flex items-center justify-between">
-              <dt className="text-muted-foreground">Shipping</dt>
-              <dd className="tabular">{order.shippingCharge > 0 ? formatPaise(order.shippingCharge) : "Free"}</dd>
-            </div>
+            {/* Absent, not "Free", when this store does not deliver the order. */}
+            {isDeliveryOrder(order) ? (
+              <div className="flex items-center justify-between">
+                <dt className="text-muted-foreground">Shipping</dt>
+                <dd className="tabular">{order.shippingCharge > 0 ? formatPaise(order.shippingCharge) : "Free"}</dd>
+              </div>
+            ) : null}
             <div className="mt-1 flex items-center justify-between border-t border-border pt-2 font-semibold">
               <dt>Total</dt>
               <dd className="tabular">{formatPaise(order.total)}</dd>

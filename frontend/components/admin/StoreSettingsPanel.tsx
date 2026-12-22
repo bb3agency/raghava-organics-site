@@ -1,9 +1,11 @@
 "use client";
 
+import Image from "next/image";
 import { useEffect, useState } from "react";
 import { useRefetchKey } from "@/hooks/use-refetch-key";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
+import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import type { AdminStoreProfile } from "@/lib/admin-api";
@@ -92,6 +94,7 @@ const DEPLOYED_WEBSITE_URL = process.env.NEXT_PUBLIC_STOREFRONT_URL ?? "(not set
 export function StoreSettingsPanel() {
   const api = useAuthenticatedApi();
   const { adminUser } = useAdminAuth();
+  const { deliveryEnabled } = useAdminDelivery();
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.settingsWrite);
 
   const refetchKey = useRefetchKey();
@@ -531,17 +534,19 @@ export function StoreSettingsPanel() {
                       never the intrinsic image size driving the panel layout. */}
                   <span className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-md border border-border bg-background">
                     {(hasUploadedLogo || logoUrl.trim()) && !logoPreviewFailed ? (
-                      /* Merchant-supplied bytes served by the API (or a legacy URL) — outside
-                         next/image remotePatterns, so a plain img is required here. */
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img
+                      /* Merchant-supplied bytes served by the API (or a legacy URL on any host):
+                         `unoptimized` loads them as they are, so no remotePatterns entry is needed. */
+                      <Image
+                        unoptimized
+                        width={56}
+                        height={56}
                         src={
                           hasUploadedLogo
                             ? `${process.env.NEXT_PUBLIC_API_BASE_URL}/store/logo?v=${logoBust}`
                             : logoUrl.trim()
                         }
                         alt="Invoice logo preview"
-                        className="max-h-full max-w-full object-contain p-1"
+                        className="h-full w-full object-contain p-1"
                         onError={() => setLogoPreviewFailed(true)}
                       />
                     ) : (
@@ -693,8 +698,8 @@ export function StoreSettingsPanel() {
                 included in your GST-inclusive prices, carved out per line — the grand total
                 always stays exactly what the customer paid, and invoices are titled TAX
                 INVOICE. Within-state vs out-of-state is classified automatically from your
-                pickup pincode (Shipping settings) against the customer&apos;s delivery
-                pincode. When off, your price is billed as-is with no tax rows anywhere and
+                store pincode (Settings, {deliveryEnabled ? "Shipping" : "Store pincode & minimum order"})
+                against the pincode the customer enters at checkout. When off, your price is billed as-is with no tax rows anywhere and
                 invoices render as a plain INVOICE. Until you set it, this follows your
                 GSTIN: on when a GSTIN is filled in below, off otherwise.
               </span>

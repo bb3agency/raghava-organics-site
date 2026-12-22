@@ -15,11 +15,10 @@ import {
   trendPeriodLabel,
   type DateRange,
 } from "@/components/admin/AdminDateRangePicker";
-import { useAuthStore } from "@/stores/auth";
-import { resolveApiBaseUrl } from "@/lib/api-base";
 import { useAdminDataRefreshEffect } from "@/hooks/use-admin-data-refresh-effect";
 import { ADMIN_DASHBOARD_REFRESH_SCOPES } from "@/lib/admin-data-refresh";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
+import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { hasAdminPermission, ADMIN_PERMISSIONS } from "@/lib/permissions";
 import type {
   AdminAnalyticsCategoryBreakdown,
@@ -38,15 +37,18 @@ import {
 } from "@/lib/admin-api";
 import { formatAdminDate, formatPaise } from "@/lib/admin-format";
 import { shippingProviderLabel } from "@/lib/shipping-provider-labels";
+import { saveFile } from "@/lib/authenticated-download";
 import { getApiErrorMessage } from "@/lib/error-messages";
-import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
+import { useAuthenticatedApi, useFileDownloader } from "@/hooks/use-authenticated-api";
 import { useAdminShell } from "@/contexts/admin-shell-context";
+import { CssVarBox } from "@/components/ui/CssVarBox";
 
 export function AdminAnalyticsPageContent() {
   const [range, setRange] = useState<DateRange>(defaultDateRange);
   const trendLabel = trendPeriodLabel(range.from, range.to);
-  const accessToken = useAuthStore((s) => s.accessToken);
+  const files = useFileDownloader();
   const { adminUser } = useAdminAuth();
+  const { showShipments } = useAdminDelivery();
   const canExport = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.analyticsExport);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -56,28 +58,19 @@ export function AdminAnalyticsPageContent() {
     if (exporting) return;
     setExporting(true);
     try {
-      const base = resolveApiBaseUrl();
-      if (!base) throw new Error("API base URL not configured");
       const { fromISO, toISO } = rangeToISO(range.from, range.to);
-      const url = `${base}/admin/analytics/revenue/export?from=${encodeURIComponent(fromISO)}&to=${encodeURIComponent(toISO)}`;
-      const response = await fetch(url, {
-        headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
-        credentials: "include",
-      });
-      if (!response.ok) throw new Error("Export failed");
-      const blob = await response.blob();
-      const objectUrl = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = objectUrl;
-      anchor.download = `analytics-revenue-${range.from}-to-${range.to}.csv`;
-      anchor.click();
-      URL.revokeObjectURL(objectUrl);
+      const filename = `analytics-revenue-${range.from}-to-${range.to}.csv`;
+      const response = await files.fetch(
+        `/admin/analytics/revenue/export${buildAdminQuery({ from: fromISO, to: toISO })}`,
+        "Export failed.",
+      );
+      await saveFile(response, { fallback: filename, filename });
     } catch (err: unknown) {
       setExportError(getApiErrorMessage(err));
     } finally {
       setExporting(false);
     }
-  }, [exporting, range.from, range.to, accessToken]);
+  }, [exporting, range.from, range.to, files]);
 
   useEffect(() => {
     if (!canExport) return;
@@ -116,7 +109,7 @@ export function AdminAnalyticsPageContent() {
       <AdminFunnelPanel from={range.from} to={range.to} />
       <AdminCategoryBreakdownPanel from={range.from} to={range.to} />
       <AdminInventoryAlertsPanel />
-      <AdminShippingProviderStatsPanel from={range.from} to={range.to} />
+      {showShipments ? <AdminShippingProviderStatsPanel from={range.from} to={range.to} /> : null}
       <AdminNotificationStatsPanel from={range.from} to={range.to} />
       <AdminSalesChartPanel from={range.from} to={range.to} />
       <AdminTopProductsPanel from={range.from} to={range.to} />
@@ -319,9 +312,9 @@ function AdminFunnelPanel({ from, to }: { from: string; to: string }) {
                 </div>
                 {/* Progress bar */}
                 <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
-                  <div
-                    className={`h-2 rounded-full transition-all duration-500 ${barColor}`}
-                    style={{ width: `${Math.max(barWidth, barWidth > 0 ? 2 : 0)}%` }}
+                  <CssVarBox
+                    className={`var-width h-2 rounded-full transition-all duration-500 ${barColor}`}
+                    vars={{ "--var-width": `${Math.max(barWidth, barWidth > 0 ? 2 : 0)}%` }}
                   />
                 </div>
               </div>
