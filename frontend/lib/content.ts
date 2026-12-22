@@ -7,6 +7,8 @@
  */
 export const STORE_TAGLINE =
   "Farm-fresh, naturally grown produce. Lab-tested. Delivered to your door.";
+/** Shown instead while delivery is switched off. */
+export const STORE_TAGLINE_NO_DELIVERY = "Farm-fresh, naturally grown produce. Lab-tested.";
 export const STORE_TAGLINE_SHORT = "Farm-fresh, naturally grown produce";
 export const HEADER_PROMO = "Shop fresh, naturally grown produce today!";
 export const CART_EMPTY_BLURB =
@@ -19,3 +21,6 @@ export const PRODUCT_CERTIFICATION_DEFAULT = "Naturally grown, Lab-tested";
 /** Homepage SEO description. */
 export const HOME_META_DESCRIPTION =
   "Native-seed fruits, vegetables, and traditional spices from 120+ partner farmers across Telangana. Lab-tested for 300+ pesticide residues. Delivered within 48 hours.";
+/** Shown instead while delivery is switched off. */
+export const HOME_META_DESCRIPTION_NO_DELIVERY =
+  "Native-seed fruits, vegetables, and traditional spices from 120+ partner farmers across Telangana. Lab-tested for 300+ pesticide residues.";

@@ -187,6 +187,7 @@ function TimelineSectionBlock({
   onOpen: (image: GalleryImage) => void;
   registerRef: (node: HTMLElement | null) => void;
 }) {
+  // Matches the `gap-2` on the rows below.
   const gap = 8;
   const rows = useMemo(
     () =>
@@ -211,11 +212,11 @@ function TimelineSectionBlock({
         </h2>
       </div>
 
-      <div className="mb-10 flex flex-col" style={{ gap }}>
+      <div className="mb-10 flex flex-col gap-2">
         {/* Before measurement the rows are empty; render nothing rather than a
             wrong-width flash. The first paint after measure is correct. */}
         {rows.map((row, rowIndex) => (
-          <div key={rowIndex} className="flex" style={{ gap }}>
+          <div key={rowIndex} className="flex gap-2">
             {row.map((tile) => (
               <button
                 key={tile.image.id}
