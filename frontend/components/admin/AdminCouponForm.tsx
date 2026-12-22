@@ -15,12 +15,15 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useAdminAuth } from "@/contexts/admin-auth-context";
+import { useAdminDelivery } from "@/contexts/admin-delivery-context";
+import { shouldOfferFreeShippingCoupon } from "@/lib/delivery-mode";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import type {
   AdminCouponListItem,
   AdminCreateCouponInput,
   AdminUpdateCouponInput,
 } from "@/lib/admin-api";
+import { getApiErrorMessage } from "@/lib/error-messages";
 import { createIdempotencyKey } from "@/lib/idempotency";
 import { ADMIN_PERMISSIONS, hasAdminPermission } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
@@ -139,6 +142,7 @@ export function AdminCouponForm({
 }: AdminCouponFormProps) {
   const api = useAuthenticatedApi();
   const { adminUser } = useAdminAuth();
+  const { deliveryEnabled } = useAdminDelivery();
   const canWrite = hasAdminPermission(adminUser, ADMIN_PERMISSIONS.couponsWrite);
   const isEdit = Boolean(coupon);
   const firstInputRef = useRef<HTMLInputElement>(null);
@@ -146,6 +150,11 @@ export function AdminCouponForm({
   // Form state
   const [code, setCode] = useState("");
   const [type, setType] = useState<AdminCreateCouponInput["type"]>("PERCENTAGE_OFF");
+  const showFreeShippingType = shouldOfferFreeShippingCoupon({
+    deliveryEnabled,
+    savedType: coupon?.type,
+    selectedType: type,
+  });
   const [value, setValue] = useState("");          // % or ₹ depending on type
   const [minOrderRupees, setMinOrderRupees] = useState(""); // displayed as ₹
   const [maxUsesTotal, setMaxUsesTotal] = useState("");
@@ -285,9 +294,7 @@ export function AdminCouponForm({
         onSaved();
       }, 800);
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error ? err.message : "An unexpected error occurred. Please try again.";
-      setSubmitError(msg);
+      setSubmitError(getApiErrorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -398,7 +405,7 @@ export function AdminCouponForm({
                 </Field>
 
                 <Field label="Discount Type" required>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className={cn("grid gap-2", showFreeShippingType ? "grid-cols-3" : "grid-cols-2")}>
                     <TypeCard
                       active={type === "PERCENTAGE_OFF"}
                       icon={Percent}
@@ -413,13 +420,15 @@ export function AdminCouponForm({
                       desc="e.g. ₹100 off"
                       onClick={() => { setType("FLAT_AMOUNT_OFF"); setValue(""); }}
                     />
-                    <TypeCard
-                      active={type === "FREE_SHIPPING"}
-                      icon={Truck}
-                      label="Free Ship"
-                      desc="Waive shipping"
-                      onClick={() => { setType("FREE_SHIPPING"); setValue("0"); }}
-                    />
+                    {showFreeShippingType ? (
+                      <TypeCard
+                        active={type === "FREE_SHIPPING"}
+                        icon={Truck}
+                        label="Free Ship"
+                        desc={deliveryEnabled ? "Waive shipping" : "Not usable while delivery is off"}
+                        onClick={() => { setType("FREE_SHIPPING"); setValue("0"); }}
+                      />
+                    ) : null}
                   </div>
                 </Field>
               </div>

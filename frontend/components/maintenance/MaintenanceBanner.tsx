@@ -1,13 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
 import {
   fetchMaintenanceStatus,
-  secondsUntilMaintenance,
+  remainingMaintenanceSeconds,
   shouldShowMaintenanceBanner,
   type MaintenanceStatus,
 } from "@/lib/maintenance-client";
+import { createPollLoop } from "@/lib/poll-loop";
 
 // Keep normal-mode polling reasonably fast so users see the maintenance banner
 // shortly after ops schedules it (without requiring any navigation/refresh).
@@ -16,19 +17,21 @@ const POLL_INTERVAL_PENDING_MS = 5_000;
 const COUNTDOWN_TICK_MS = 1_000;
 
 /**
- * Global maintenance banner. Mounted in the root layout so every non-ops
+ * Global maintenance banner. Mounted in the root layout so every customer-facing
  * route sees it. The component:
  *
- *   1. Polls `/api/v1/maintenance/status` on a slow cadence (60s) when the
- *      site is healthy. The endpoint is intentionally rate-limit-exempt and
- *      cached in-process on the backend, so this poll is essentially free.
+ *   1. Polls `/api/v1/maintenance/status` every 10s
+ *      (`POLL_INTERVAL_NORMAL_MS`) when the site is healthy. The endpoint is
+ *      intentionally rate-limit-exempt and cached in-process on the backend, so
+ *      this poll is essentially free.
  *   2. Switches to a fast cadence (5s) the moment maintenance becomes
  *      `pending`, plus a 1s local countdown tick, so the displayed time
  *      remains accurate without hammering the backend.
- *   3. Hides itself on every `/ops/*` route — operators need the full
- *      console without a banner blocking the top of the viewport, and
- *      the ops console explicitly surfaces the same state in its
- *      load-shed panel.
+ *   3. Hides itself — and stops polling entirely — on every `/ops/*` AND
+ *      `/admin/*` route (`skipMaintenancePoll`). Operators and merchants need
+ *      the full console without a banner blocking the top of the viewport, and
+ *      the ops console explicitly surfaces the same state in its load-shed
+ *      panel.
  *   4. Renders nothing during `normal | reduced | emergency` — those modes
  *      degrade gracefully without a global UX takeover.
  *
@@ -48,13 +51,15 @@ const COUNTDOWN_TICK_MS = 1_000;
  *                fresh tab during the window or had one already loaded
  *                when the cutover fired. The reload is guarded by a ref so
  *                a slow follow-up poll cannot trigger a second reload.
- *                The `/ops/*` console is exempt (operators need to keep
- *                using the console to exit maintenance).
+ *                The `/ops/*` and `/admin/*` consoles are exempt (operators
+ *                need to keep using the console to exit maintenance).
  */
 export function MaintenanceBanner() {
   const pathname = usePathname() ?? "";
   const [status, setStatus] = useState<MaintenanceStatus | null>(null);
-  const [tick, setTick] = useState(0);
+  // Local times: when `status` landed, and the last countdown tick.
+  const [receivedAt, setReceivedAt] = useState(0);
+  const [now, setNow] = useState(0);
 
   // Tracks whether we have already initiated a force-reload for the current
   // pending→active cutover. Without this guard a 5-second poll that keeps
@@ -70,62 +75,44 @@ export function MaintenanceBanner() {
   useEffect(() => {
     if (skipMaintenancePoll) return;
     let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const poll = async (forced = false) => {
+    const loop = createPollLoop(async () => {
       try {
         const next = await fetchMaintenanceStatus();
         if (!cancelled) {
+          const landedAt = Date.now();
           setStatus(next);
+          setReceivedAt(landedAt);
+          setNow(landedAt);
         }
-        if (!cancelled && !forced) {
-          const interval =
-            next.mode === "maintenance" && next.phase === "pending"
-              ? POLL_INTERVAL_PENDING_MS
-              : POLL_INTERVAL_NORMAL_MS;
-          timer = setTimeout(() => void poll(), interval);
-        }
+        return next.mode === "maintenance" && next.phase === "pending"
+          ? POLL_INTERVAL_PENDING_MS
+          : POLL_INTERVAL_NORMAL_MS;
       } catch {
         // Backend unreachable — keep last-known status. If the backend is
         // down we already render whatever we last knew (possibly nothing),
         // which is the most conservative default.
-        if (!cancelled && !forced) {
-          timer = setTimeout(() => void poll(), POLL_INTERVAL_NORMAL_MS);
-        }
+        return POLL_INTERVAL_NORMAL_MS;
       }
-    };
+    });
 
-    const triggerImmediatePoll = () => {
-      if (cancelled) return;
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      // `forced=true` means "don't schedule from this invocation"; the next
-      // scheduled cadence is handled by the regular poll loop.
-      void poll(true);
-      // Re-arm normal cadence immediately after the forced poll so we don't
-      // accidentally pause polling due to repeated focus/visibility events.
-      timer = setTimeout(() => void poll(), POLL_INTERVAL_NORMAL_MS);
-    };
-
-    void poll();
-    window.addEventListener("focus", triggerImmediatePoll);
-    window.addEventListener("online", triggerImmediatePoll);
-    document.addEventListener("visibilitychange", triggerImmediatePoll);
+    void loop.runNow();
+    window.addEventListener("focus", loop.runIfIdle);
+    window.addEventListener("online", loop.runIfIdle);
+    document.addEventListener("visibilitychange", loop.runIfIdle);
 
     return () => {
       cancelled = true;
-      if (timer) clearTimeout(timer);
-      window.removeEventListener("focus", triggerImmediatePoll);
-      window.removeEventListener("online", triggerImmediatePoll);
-      document.removeEventListener("visibilitychange", triggerImmediatePoll);
+      loop.stop();
+      window.removeEventListener("focus", loop.runIfIdle);
+      window.removeEventListener("online", loop.runIfIdle);
+      document.removeEventListener("visibilitychange", loop.runIfIdle);
     };
   }, [skipMaintenancePoll]);
 
   useEffect(() => {
     if (!status || status.phase !== "pending") return;
-    const interval = setInterval(() => setTick((t) => t + 1), COUNTDOWN_TICK_MS);
+    const interval = setInterval(() => setNow(Date.now()), COUNTDOWN_TICK_MS);
     return () => clearInterval(interval);
   }, [status?.phase, status]);
 
@@ -133,7 +120,8 @@ export function MaintenanceBanner() {
   // the next request via its maintenance gate (`auth_request` → 401 →
   // `error_page 401 =503 /maintenance.html`) and serve the static page,
   // replacing this stale React tree with the branded downtime UX.
-  // Skipped on `/ops/*` so operators retain access to the console.
+  // Skipped on `/ops/*` and `/admin/*` so operators and merchants retain
+  // access to their consoles.
   useEffect(() => {
     if (skipMaintenancePoll) return;
     if (typeof window === "undefined") return;
@@ -144,11 +132,7 @@ export function MaintenanceBanner() {
     window.location.reload();
   }, [skipMaintenancePoll, status?.mode, status?.phase, status]);
 
-  const secondsRemaining = useMemo(() => {
-    if (!status || status.phase !== "pending") return 0;
-    const base = secondsUntilMaintenance(status);
-    return Math.max(0, base - tick);
-  }, [status, tick]);
+  const secondsRemaining = remainingMaintenanceSeconds(status, receivedAt, now);
 
   if (skipMaintenancePoll) return null;
   if (!shouldShowMaintenanceBanner(status)) return null;

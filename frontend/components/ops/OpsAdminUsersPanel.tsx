@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { CircleCheck, UserPlus } from "lucide-react";
+import { OpsAdminPermissionsDialog } from "@/components/ops/OpsAdminPermissionsDialog";
 import { OpsOtpDialog } from "@/components/ops/OpsOtpDialog";
 import { OpsPersonCell } from "@/components/ops/OpsPersonCell";
 import { OpsReasonField, REASON_MIN_LENGTH } from "@/components/ops/OpsReasonField";
@@ -22,6 +23,8 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { formatOpsDateTime } from "@/lib/ops-format";
 import { getApiErrorMessageWithHint } from "@/lib/error-messages";
+import { runLatest } from "@/lib/request-sequence";
+import { useRequestSequence } from "@/hooks/use-request-sequence";
 import {
   deactivateMerchantAdminUserClient,
   listMerchantAdminUsersClient,
@@ -42,19 +45,20 @@ export function OpsAdminUsersPanel() {
   const [loading, setLoading] = useState(true);
   const [target, setTarget] = useState<MerchantAdminUserListItem | null>(null);
   const [reason, setReason] = useState("");
+  const [editing, setEditing] = useState<MerchantAdminUserListItem | null>(null);
 
+  const sequence = useRequestSequence();
   const load = useCallback(async () => {
     setLoading(true);
-    try {
-      const result = await listMerchantAdminUsersClient({ limit: 100 });
-      setUsers(Array.isArray(result.items) ? result.items : []);
-      setError(null);
-    } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    await runLatest(sequence, () => listMerchantAdminUsersClient({ limit: 100 }), {
+      success: (result) => {
+        setUsers(Array.isArray(result.items) ? result.items : []);
+        setError(null);
+      },
+      error: (err) => setError(getApiErrorMessageWithHint(err)),
+      settled: () => setLoading(false),
+    });
+  }, [sequence]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 0);
@@ -65,6 +69,11 @@ export function OpsAdminUsersPanel() {
     setMessage(null);
     setReason("");
     setTarget(user);
+  }
+
+  function openEdit(user: MerchantAdminUserListItem) {
+    setMessage(null);
+    setEditing(user);
   }
 
   const activeCount = users.filter((u) => u.isActive).length;
@@ -112,9 +121,14 @@ export function OpsAdminUsersPanel() {
             hideOnMobile: true,
             cell: (row: MerchantAdminUserListItem) =>
               row.isActive ? (
-                <Button type="button" variant="ghost" size="sm" className="text-destructive" onClick={() => openDeactivate(row)}>
-                  Deactivate
-                </Button>
+                <div className="flex justify-end gap-1">
+                  <Button type="button" variant="ghost" size="sm" onClick={() => openEdit(row)}>
+                    Edit permissions
+                  </Button>
+                  <Button type="button" variant="ghost" size="sm" className="text-destructive" onClick={() => openDeactivate(row)}>
+                    Deactivate
+                  </Button>
+                </div>
               ) : null,
           },
         ]
@@ -152,12 +166,17 @@ export function OpsAdminUsersPanel() {
           loading={loading}
           caption="Merchant admin accounts"
           mobileTitle={(row) => (
-            <div className="flex min-w-0 items-center justify-between gap-3">
+            <div className="flex min-w-0 flex-col gap-3">
               <OpsPersonCell name={row.name} email={row.email} />
               {canWrite && row.isActive ? (
-                <Button type="button" variant="outline" size="sm" className="shrink-0 text-destructive" onClick={() => openDeactivate(row)}>
-                  Deactivate
-                </Button>
+                <div className="flex flex-wrap gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={() => openEdit(row)}>
+                    Edit permissions
+                  </Button>
+                  <Button type="button" variant="outline" size="sm" className="text-destructive" onClick={() => openDeactivate(row)}>
+                    Deactivate
+                  </Button>
+                </div>
               ) : null}
             </div>
           )}
@@ -177,6 +196,7 @@ export function OpsAdminUsersPanel() {
         open={target !== null}
         onOpenChange={(open) => (!open ? setTarget(null) : undefined)}
         action="admin-user-deactivate"
+        targetId={target?.id}
         title="Deactivate this merchant admin?"
         description="They lose admin access immediately and are signed out of every device."
         confirmLabel="Deactivate"
@@ -202,6 +222,18 @@ export function OpsAdminUsersPanel() {
           </>
         ) : null}
       </OpsOtpDialog>
+
+      {editing ? (
+        <OpsAdminPermissionsDialog
+          key={editing.id}
+          admin={editing}
+          onClose={() => setEditing(null)}
+          onSaved={async (text) => {
+            setMessage(text);
+            await load();
+          }}
+        />
+      ) : null}
     </ConsolePage>
   );
 }

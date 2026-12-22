@@ -145,6 +145,8 @@ export interface AdminOrderListItem {
   shipBlockReason: string | null;
   /** Merchant-fulfilled local delivery order — no courier is ever booked. */
   isLocalDelivery?: boolean;
+  /** Recorded when the order was placed. False: delivery happens outside this store. Missing = true. */
+  deliveryEnabled?: boolean;
   shippingMode: string;
 }
 
@@ -192,6 +194,8 @@ export interface AdminBoardOrderItem {
   shipBlockReason: string | null;
   /** Merchant-fulfilled local delivery order — no courier is ever booked. */
   isLocalDelivery?: boolean;
+  /** Recorded when the order was placed. False: delivery happens outside this store. Missing = true. */
+  deliveryEnabled?: boolean;
   shippingMode: string;
 }
 
@@ -290,6 +294,8 @@ export interface AdminOrderDetailFull {
   shipBlockReason: string | null;
   /** Merchant-fulfilled local delivery order (selectedShippingProvider = LOCAL). */
   isLocalDelivery?: boolean;
+  /** Recorded when the order was placed. False: delivery happens outside this store. Missing = true. */
+  deliveryEnabled?: boolean;
   /**
    * Why the last "Ship order" produced no AWB. Booking is asynchronous, so this is the
    * merchant's only visibility into a courier rejection. Admin-only.
@@ -320,11 +326,13 @@ export interface AdminOrderDetailFull {
     refundedAmountPaise: number;
   } | null;
   /**
-   * Cancelled order whose refund has not gone back to the customer (nothing
-   * refunded, nothing with the provider). Null when no refund is owed.
+   * Money that must go back to the customer and has not: a cancelled order, an
+   * approved return or an admin refund. Null when no refund is owed.
    */
   refundOwed?: {
     amountPaise: number;
+    /** MANUAL = cash on delivery: the merchant pays, then records it. Absent on older backends. */
+    channel?: "GATEWAY" | "MANUAL";
     /** Still on the automatic retry schedule (up to 3 days after the first failure). */
     autoRetrying: boolean;
     lastError: string | null;
@@ -352,6 +360,8 @@ export interface AdminOrderDetailFull {
     hasPdf: boolean;
     issuedAt: string;
   } | null;
+  /** One per refund against the invoice, oldest first. */
+  creditNotes?: Array<{ creditNoteNumber: string; amountPaise: number; issuedAt: string }>;
   packingBox?: {
     lengthCm: number;
     widthCm: number;
@@ -423,6 +433,12 @@ export interface AdminProductVariant {
   gstRatePercent?: number;
   isActive: boolean;
   sortOrder?: number;
+  /**
+   * Real stock figures, present on admin product DETAIL only (absent on the
+   * admin product list and on variant writes). `null` means the variant has no
+   * inventory row yet — never stocked, which is not the same as 0 on hand.
+   */
+  inventory?: { quantity: number; lowStockThreshold: number } | null;
 }
 
 export interface AdminProductImage {
@@ -768,6 +784,8 @@ export interface AdminShipmentDetail {
 export interface AdminBulkInventoryResult {
   updated: number;
   failed: string[];
+  /** Groups every movement of this run; findable in each variant's history. */
+  batchId: string;
 }
 
 export interface AdminInventoryAlertItem {
@@ -852,12 +870,41 @@ export interface AdminInventoryListItem {
   variant: AdminInventoryVariant;
 }
 
+/** `?stock=` on GET /admin/inventory — reservation-aware, same rule as the dashboard tiles. */
+export type AdminInventoryStockFilter = "out" | "low";
+
+/** Prisma `StockMovementType`. Unknown values are rendered verbatim, never dropped. */
+export type AdminStockMovementType =
+  | "SALE"
+  | "CANCELLATION"
+  | "RETURN"
+  | "ORDER_ITEM_EDIT"
+  | "MANUAL_ADJUST"
+  | "BULK_ADJUST"
+  | "IMPORT"
+  | "INITIAL"
+  | "RECONCILIATION";
+
+/** Prisma `StockActorType`. */
+export type AdminStockActorType = "ADMIN" | "CUSTOMER" | "OPS" | "SYSTEM";
+
 export interface AdminInventoryHistoryItem {
   id: string;
+  /** Movement kind; a string (not a closed union at runtime) so a new enum member renders. */
+  type: AdminStockMovementType | string;
   delta: number;
+  /** Null only for rows written before the movement ledger existed. */
+  quantityBefore: number | null;
   quantityAfter: number;
   reason: string | null;
+  actorType: AdminStockActorType | string;
   adminUserId: string | null;
+  /** Denormalised actor name — survives staff offboarding. */
+  actorLabel: string | null;
+  orderId: string | null;
+  returnRequestId: string | null;
+  /** Shared by every movement of one bulk update / import / reconciliation run. */
+  batchId: string | null;
   createdAt: string;
 }
 
@@ -1088,6 +1135,8 @@ export function buildOrdersExportQuery(params: {
   status?: string;
   search?: string;
   paymentMode?: string;
+  refund?: string;
+  deliveryEnabled?: string;
 }): string {
   return buildAdminQuery({
     from: toIsoDateRange(params.from, false),
@@ -1095,6 +1144,8 @@ export function buildOrdersExportQuery(params: {
     status: params.status,
     search: params.search,
     paymentMode: params.paymentMode,
+    refund: params.refund,
+    deliveryEnabled: params.deliveryEnabled,
   });
 }
 

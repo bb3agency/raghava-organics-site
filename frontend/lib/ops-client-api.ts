@@ -13,17 +13,23 @@ export type OpsOtpActionType =
   | "load-shed-change"
   | "user-deactivate"
   | "admin-user-deactivate"
+  | "admin-permissions-update"
   | "system-restart"
-  | "invite-revoke";
+  | "invite-revoke"
+  | "delivery-mode";
 
 export interface OpsSession {
   id: string;
   email: string;
   name: string;
   permissions: OpsPermission[];
-  mfaEnabled: boolean;
   ipAllowlist: string[];
   lastLoginAt: string | null;
+  /** Address the server sees for this browser. This and the two below are absent on older APIs. */
+  clientIp?: string;
+  ipAllowlistStatus?: "unrestricted" | "allowed" | "not_allowed";
+  /** False: requests from outside the allowlist are only recorded. */
+  ipAllowlistEnforced?: boolean;
 }
 
 export type OpsLoadShedMode = "normal" | "reduced" | "emergency" | "maintenance";
@@ -50,9 +56,20 @@ export interface OpsLoadShedStatus {
   reason: string | null;
 }
 
+/** The delivery on/off switch. No saved row means it was never changed: delivery is on. */
+export interface OpsDeliveryMode {
+  deliveryEnabled: boolean;
+  reason: string | null;
+  setAt: string | null;
+  setByOpsUserId: string | null;
+  /** Orders placed with delivery on that still have to be shipped or delivered. */
+  openDeliveryOrders: number;
+}
+
 /** Mirrors the backend `OpsActionType` enum — the only valid audit `actionType` filters. */
 export const OPS_AUDIT_ACTION_TYPES = [
   "LOAD_SHED_CHANGE",
+  "DELIVERY_MODE_CHANGE",
   "ENV_READ",
   "ENV_UPDATE",
   "CONTAINER_RESTART",
@@ -69,6 +86,9 @@ export const OPS_AUDIT_ACTION_TYPES = [
   "USER_DEACTIVATED",
   "OPS_USER_LOGGED_IN",
   "OPS_USER_LOGGED_OUT",
+  "QUEUE_MUTATION",
+  "ADMIN_PERMISSIONS_UPDATED",
+  "IP_ALLOWLIST_VIOLATION",
 ] as const;
 
 export type OpsAuditActionType = (typeof OPS_AUDIT_ACTION_TYPES)[number];
@@ -102,7 +122,8 @@ export interface OpsOverview {
     restartPendingKeys: string[];
   };
   queues: {
-    deadLetterTotal: number;
+    /** Null when the queue could not be read. */
+    deadLetterTotal: number | null;
     deadLetterBySource: Array<{ queue: string; count: number }>;
     items: Array<{ name: string; waiting: number; active: number; delayed: number; failed: number }>;
   };
@@ -125,6 +146,26 @@ export interface OpsOverview {
     }>;
   };
   pendingOtpChallenges: number;
+}
+
+/** `GET /ops/audit/verify`: result of recomputing the audit hash chain. */
+export interface OpsAuditVerification {
+  valid: boolean;
+  /** False when only the newest entries were checked. */
+  complete: boolean;
+  checkedAt: string;
+  checkedEntries: number;
+  totalEntries: number;
+  /** Entries in the older format, which never covered who acted or from where. */
+  legacyEntries: number;
+  unverifiableEntries: number;
+  latestHash: string | null;
+  issueCount: number;
+  issues: Array<{ id: string; requestId: string; createdAt: string; kind: string }>;
+}
+
+export async function verifyOpsAuditChainClient(): Promise<OpsAuditVerification> {
+  return opsFetch<OpsAuditVerification>("/ops/audit/verify");
 }
 
 export interface OpsAuditList {
@@ -271,6 +312,25 @@ export interface OpsPendingOtpItem {
   expiresAt: string;
 }
 
+export interface OpsDeadLetterEntry {
+  id: string;
+  sourceQueue: string;
+  jobName: string;
+  jobId: string;
+  errorMessage: string;
+  failedAt: string;
+  status: "REPLAYABLE" | "IN_PROGRESS" | "DONE" | "GONE" | "NOT_ALLOWED";
+  /** Why it cannot be replayed. Null when it can. */
+  note: string | null;
+}
+
+export interface OpsDeadLetterPage {
+  items: OpsDeadLetterEntry[];
+  page: number;
+  limit: number;
+  total: number;
+}
+
 export interface OpsDlqSummary {
   total: number;
   bySourceQueue: Record<string, number>;
@@ -381,15 +441,7 @@ export async function logoutOpsSession(): Promise<{ message: string }> {
 }
 
 export async function getOpsSessionClient(): Promise<OpsSession> {
-  const result = await opsFetch<{
-    id: string;
-    email: string;
-    name: string;
-    permissions: string[];
-    mfaEnabled: boolean;
-    ipAllowlist: string[];
-    lastLoginAt: string | null;
-  }>("/ops/session");
+  const result = await opsFetch<Omit<OpsSession, "permissions"> & { permissions: string[] }>("/ops/session");
   return {
     ...result,
     permissions: normalizeOpsPermissions(result.permissions),
@@ -417,12 +469,30 @@ export async function setOpsLoadShedMode(input: {
   });
 }
 
+export async function getOpsDeliveryMode(): Promise<OpsDeliveryMode> {
+  return opsFetch<OpsDeliveryMode>("/ops/delivery-mode");
+}
+
+export async function setOpsDeliveryMode(input: {
+  deliveryEnabled: boolean;
+  reason: string;
+  challengeId: string;
+  otpCode: string;
+}): Promise<{ deliveryEnabled: boolean; updated: boolean; setAt: string | null }> {
+  return opsFetch("/ops/delivery-mode", {
+    method: "POST",
+    body: JSON.stringify({ ...input, otpCode: normalizedOtpCode(input.otpCode) }),
+  });
+}
+
+/** @param targetId - The user or invite the action will change; the code then works for that record only. */
 export async function requestOpsOtpChallenge(
   action: OpsOtpActionType,
+  targetId?: string,
 ): Promise<OpsOtpChallengeResponse> {
   return opsFetch("/ops/otp/request", {
     method: "POST",
-    body: JSON.stringify({ action }),
+    body: JSON.stringify({ action, ...(targetId ? { targetId } : {}) }),
   });
 }
 
@@ -724,6 +794,25 @@ export async function deactivateMerchantAdminUserClient(input: {
   });
 }
 
+/** Replaces the admin's whole permission set. */
+export async function updateMerchantAdminPermissionsClient(input: {
+  adminUserId: string;
+  permissions: string[];
+  reason: string;
+  challengeId: string;
+  otpCode: string;
+}): Promise<{ adminUserId: string; permissions: string[] }> {
+  return opsFetch(`/ops/admin-users/${input.adminUserId}/permissions`, {
+    method: "POST",
+    body: JSON.stringify({
+      permissions: input.permissions,
+      reason: input.reason,
+      challengeId: input.challengeId,
+      otpCode: normalizedOtpCode(input.otpCode),
+    }),
+  });
+}
+
 export async function scheduleOpsSystemRestart(input: {
   delayMinutes: number;
   challengeId: string;
@@ -770,6 +859,17 @@ export async function getOpsMetricsTextClient(): Promise<string> {
 
 export async function getOpsDlqSummaryClient(): Promise<OpsDlqSummary> {
   return opsFetch<OpsDlqSummary>("/ops/queues/dlq/summary");
+}
+
+export async function getOpsDeadLettersClient(query: { page: number; limit: number }): Promise<OpsDeadLetterPage> {
+  return opsFetch<OpsDeadLetterPage>(buildPath("/ops/queues/dlq/entries", query));
+}
+
+/** Runs the original job once more. A second replay of the same job gets a 409. */
+export async function replayOpsDeadLetterClient(
+  id: string,
+): Promise<{ replayed: boolean; sourceQueue: string; jobName: string; jobId: string }> {
+  return opsFetch(`/ops/queues/dlq/entries/${encodeURIComponent(id)}/replay`, { method: "POST" });
 }
 
 /** Bull Board runs on the API host and uses the `ops_session` cookie set there. */

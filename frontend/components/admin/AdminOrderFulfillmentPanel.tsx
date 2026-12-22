@@ -16,13 +16,16 @@ import {
   Bike,
   MapPin,
 } from "lucide-react";
-import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
-import { getBrowserApiBaseUrl } from "@/lib/api-base";
+import { useAuthenticatedApi, useFileDownloader } from "@/hooks/use-authenticated-api";
+import { saveFile } from "@/lib/authenticated-download";
 import { resolveDownloadFilename } from "@/lib/download-filename";
-import { parseApiErrorFromResponse } from "@/lib/api";
-import { createIdempotencyKey } from "@/lib/idempotency";
+import { createRequestSequence, runLatest } from "@/lib/request-sequence";
+import { createRetryableAction } from "@/lib/retryable-action";
 import { notifyAdminDataChanged } from "@/lib/admin-data-refresh";
-import { getApiErrorMessageWithHint, getOpsErrorDetail } from "@/lib/error-messages";
+import { getAdminOrderErrorMessage } from "@/lib/delivery-errors";
+import { getOpsErrorDetail } from "@/lib/error-messages";
+import { deliveryOffOrderNotice } from "@/lib/delivery-mode";
+import { resolveOrderFulfilment } from "@/lib/order-fulfilment";
 import { isInvoiceEligibleOrderStatus } from "@/lib/order-status-ui";
 import { toast } from "@/lib/toast";
 import { shippingProviderLabel } from "@/lib/shipping-provider-labels";
@@ -41,6 +44,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { Notice } from "@/components/ui/console";
 import { Textarea } from "@/components/ui/textarea";
 import type {
   AdminOrderDetail,
@@ -64,22 +68,24 @@ function codCollectionCopy(
   if (paymentMode !== "COD") {
     return "Prepaid — captured via Razorpay.";
   }
+  if (paymentStatus === "REFUNDED") return "The cash has been refunded to the customer.";
+  if (orderStatus === "CANCELLED") return "Nothing to collect — the order was cancelled.";
   if (isLocalDelivery) {
     if (paymentStatus === "CAPTURED") {
-      return "COD collected — captured when the order was marked DELIVERED.";
+      return "Cash collected when the order was marked delivered.";
     }
-    return "You collect cash on delivery — payment is captured automatically when you mark the order DELIVERED.";
+    return "You collect the cash. The order shows as paid when you mark it delivered.";
   }
   const providerLabel = shippingProvider
-    ? (shippingProviderLabel(shippingProvider) === "—" ? "the shipping provider" : shippingProviderLabel(shippingProvider))
-    : "the shipping provider";
+    ? (shippingProviderLabel(shippingProvider) === "—" ? "the courier" : shippingProviderLabel(shippingProvider))
+    : "the courier";
   if (paymentStatus === "CAPTURED") {
-    return `COD collected — synced from ${providerLabel} delivery webhook.`;
+    return `Cash collected by ${providerLabel}.`;
   }
   if (orderStatus === "DELIVERED") {
-    return "Delivered — awaiting payment capture from webhook.";
+    return "Delivered. Waiting for the cash to be confirmed.";
   }
-  return `${providerLabel} collects cash on delivery; captured automatically on DELIVERED webhook.`;
+  return `To be collected by ${providerLabel} on delivery.`;
 }
 
 export function AdminOrderFulfillmentPanel({
@@ -87,7 +93,7 @@ export function AdminOrderFulfillmentPanel({
   hideOrderPicker = false,
 }: AdminOrderFulfillmentPanelProps) {
   const api = useAuthenticatedApi();
-  const accessToken = useAuthStore((s) => s.accessToken);
+  const files = useFileDownloader();
   const user = useAuthStore((s) => s.user);
   const canWrite = hasAdminPermission(user, ADMIN_PERMISSIONS.ordersWrite);
   const canNotify = hasAdminPermission(user, ADMIN_PERMISSIONS.ordersNotify);
@@ -121,13 +127,19 @@ export function AdminOrderFulfillmentPanel({
   const [cancelNote, setCancelNote] = useState("");
   const [pickupWasScheduled, setPickupWasScheduled] = useState(false);
   const pollCancelRef = useRef<(() => void) | null>(null);
+  // A retry after a timeout replays the same action (booking, pickup, cancel) instead of
+  // requesting it twice, and a double click sends one request.
+  const [orderAction] = useState(createRetryableAction);
+  const [detailSequence] = useState(createRequestSequence);
+  // Leaving the page or switching order ends the AWB poll.
+  useEffect(() => () => pollCancelRef.current?.(), [selectedOrderId]);
 
   const loadOrders = useCallback(async () => {
     try {
       const data = await api<AdminOrdersListResponse>("/admin/orders?page=1&limit=30");
       setOrders(getPaginatedItems(data));
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     }
   }, [api]);
 
@@ -136,17 +148,16 @@ export function AdminOrderFulfillmentPanel({
       if (!orderId) { setDetail(null); return; }
       setLoadingDetail(true);
       setError(null);
-      try {
-        const data = await api<AdminOrderDetail>(`/admin/orders/${orderId}`);
-        setDetail(data);
-      } catch (err) {
-        setDetail(null);
-        setError(getApiErrorMessageWithHint(err));
-      } finally {
-        setLoadingDetail(false);
-      }
+      await runLatest(detailSequence, () => api<AdminOrderDetail>(`/admin/orders/${orderId}`), {
+        success: setDetail,
+        error: (err) => {
+          setDetail(null);
+          setError(getAdminOrderErrorMessage(err));
+        },
+        settled: () => setLoadingDetail(false),
+      });
     },
-    [api],
+    [api, detailSequence],
   );
 
   useEffect(() => {
@@ -157,7 +168,7 @@ export function AdminOrderFulfillmentPanel({
         const data = await api<AdminOrdersListResponse>("/admin/orders?page=1&limit=30");
         if (!cancelled) setOrders(getPaginatedItems(data));
       } catch (err) {
-        if (!cancelled) setError(getApiErrorMessageWithHint(err));
+        if (!cancelled) setError(getAdminOrderErrorMessage(err));
       }
     })();
     return () => { cancelled = true; };
@@ -179,7 +190,7 @@ export function AdminOrderFulfillmentPanel({
         const data = await api<AdminOrderDetail>(`/admin/orders/${selectedOrderId}`);
         if (!cancelled) setDetail(data);
       } catch (err) {
-        if (!cancelled) { setDetail(null); setError(getApiErrorMessageWithHint(err)); }
+        if (!cancelled) { setDetail(null); setError(getAdminOrderErrorMessage(err)); }
       } finally {
         if (!cancelled) setLoadingDetail(false);
       }
@@ -290,11 +301,11 @@ export function AdminOrderFulfillmentPanel({
     let accepted = false;
     try {
       const method = options.method ?? "POST";
-      await api(endpoint.replace(":id", selectedOrderId), {
-        method,
-        idempotencyKey: createIdempotencyKey(),
-        body: JSON.stringify(options.body ?? {}),
-      });
+      const url = endpoint.replace(":id", selectedOrderId);
+      const body = options.body ?? {};
+      await orderAction.run({ method, url, body }, (idempotencyKey) =>
+        api(url, { method, idempotencyKey, body: JSON.stringify(body) }),
+      );
       accepted = true;
       if (actionKey === "ship") {
         setSuccess("Shipment booking queued — polling for AWB (up to 60s)…");
@@ -308,7 +319,7 @@ export function AdminOrderFulfillmentPanel({
         notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
       }
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -323,16 +334,17 @@ export function AdminOrderFulfillmentPanel({
     setError(null);
     setSuccess(null);
     try {
-      const result = await api<{ awbNumber: string; customerNotified: boolean }>(
-        `/admin/orders/${selectedOrderId}/attach-awb`,
-        {
+      const url = `/admin/orders/${selectedOrderId}/attach-awb`;
+      const body = {
+        awbNumber: awb,
+        ...(attachShipmentId.trim() ? { shiprocketShipmentId: attachShipmentId.trim() } : {}),
+      };
+      const result = await orderAction.run({ url, body }, (idempotencyKey) =>
+        api<{ awbNumber: string; customerNotified: boolean }>(url, {
           method: "POST",
-          idempotencyKey: createIdempotencyKey(),
-          body: JSON.stringify({
-            awbNumber: awb,
-            ...(attachShipmentId.trim() ? { shiprocketShipmentId: attachShipmentId.trim() } : {}),
-          }),
-        },
+          idempotencyKey,
+          body: JSON.stringify(body),
+        }),
       );
       setAttachAwbValue("");
       setAttachShipmentId("");
@@ -346,7 +358,7 @@ export function AdminOrderFulfillmentPanel({
       if (!hideOrderPicker) await loadOrders();
       notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -358,9 +370,9 @@ export function AdminOrderFulfillmentPanel({
     setError(null);
     setSuccess(null);
     try {
-      const result = await api<AdminPrintLabelResponse>(
-        `/admin/orders/${selectedOrderId}/print-label`,
-        { method: "POST", idempotencyKey: createIdempotencyKey(), body: JSON.stringify({}) },
+      const url = `/admin/orders/${selectedOrderId}/print-label`;
+      const result = await orderAction.run({ url }, (idempotencyKey) =>
+        api<AdminPrintLabelResponse>(url, { method: "POST", idempotencyKey, body: JSON.stringify({}) }),
       );
       if (result.labelUrl) {
         window.open(result.labelUrl, "_blank", "noopener,noreferrer");
@@ -390,7 +402,7 @@ export function AdminOrderFulfillmentPanel({
       await loadDetail(selectedOrderId);
       notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -402,9 +414,9 @@ export function AdminOrderFulfillmentPanel({
     setError(null);
     setSuccess(null);
     try {
-      const result = await api<AdminSchedulePickupResponse>(
-        `/admin/orders/${selectedOrderId}/schedule-pickup`,
-        { method: "POST", idempotencyKey: createIdempotencyKey(), body: JSON.stringify({}) },
+      const url = `/admin/orders/${selectedOrderId}/schedule-pickup`;
+      const result = await orderAction.run({ url }, (idempotencyKey) =>
+        api<AdminSchedulePickupResponse>(url, { method: "POST", idempotencyKey, body: JSON.stringify({}) }),
       );
       setPickupWasScheduled(true);
       const isDelhivery = shipment?.provider === "DELHIVERY";
@@ -438,38 +450,26 @@ export function AdminOrderFulfillmentPanel({
       // gave nothing specific.
       const detail = getOpsErrorDetail(err);
       const specificReason = detail?.replace(/^Server:\s*/, "").trim();
-      setError(specificReason || getApiErrorMessageWithHint(err));
+      setError(specificReason || getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
   };
 
   const downloadInvoice = async () => {
-    if (!selectedOrderId || !detail || !accessToken) return;
-    const url = `${getBrowserApiBaseUrl()}/admin/orders/${selectedOrderId}/invoice.pdf`;
+    if (!selectedOrderId || !detail) return;
     setBusyAction("invoice");
     setError(null);
     try {
-      const response = await fetch(url, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-        credentials: "include",
-      });
-      if (!response.ok) {
-        throw await parseApiErrorFromResponse(response, "Unable to download invoice.");
-      }
-      const blob = await response.blob();
-      const objectUrl = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = objectUrl;
-      anchor.download = resolveDownloadFilename(
-        response,
-        detail.invoice?.invoiceNumber
+      const response = await files.fetch(
+        `/admin/orders/${selectedOrderId}/invoice.pdf`,
+        "Unable to download invoice.",
+      );
+      await saveFile(response, {
+        fallback: detail.invoice?.invoiceNumber
           ? `${detail.invoice.invoiceNumber}.pdf`
           : `${detail.orderNumber}-invoice.pdf`,
-      );
-      anchor.click();
-      // Deferred: revoking synchronously can abort the save in Firefox/Safari.
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+      });
       // First download may have generated the invoice on demand — refresh so the
       // invoice number shows in the panel.
       if (!detail.invoice?.hasPdf) {
@@ -481,7 +481,7 @@ export function AdminOrderFulfillmentPanel({
         }
       }
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -491,18 +491,14 @@ export function AdminOrderFulfillmentPanel({
   // bill packed with the order. Falls back to a download when the popup is blocked
   // (common on mobile).
   const printInvoice = async () => {
-    if (!selectedOrderId || !detail || !accessToken) return;
-    const url = `${getBrowserApiBaseUrl()}/admin/orders/${selectedOrderId}/invoice.pdf`;
+    if (!selectedOrderId || !detail) return;
     setBusyAction("print-invoice");
     setError(null);
     try {
-      const response = await fetch(url, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-        credentials: "include",
-      });
-      if (!response.ok) {
-        throw await parseApiErrorFromResponse(response, "Unable to load invoice for printing.");
-      }
+      const response = await files.fetch(
+        `/admin/orders/${selectedOrderId}/invoice.pdf`,
+        "Unable to load invoice for printing.",
+      );
       const blob = await response.blob();
       const objectUrl = URL.createObjectURL(new Blob([blob], { type: "application/pdf" }));
       const win = window.open(objectUrl, "_blank");
@@ -522,39 +518,31 @@ export function AdminOrderFulfillmentPanel({
       setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
       setSuccess("Invoice ready to print.");
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
   };
 
   const shipment = detail?.shipment;
-  // Merchant-fulfilled local delivery: no courier is ever booked for this order.
-  // Ship / schedule pickup / print label / sync do not apply — the admin delivers
-  // it directly, advances the status manually, and prints the invoice instead.
-  const isLocal = detail?.isLocalDelivery === true;
-  const hasShipment = Boolean(shipment?.awb);
+  // Which steps apply to this order, including none at all when it was placed while delivery was
+  // off. See lib/order-fulfilment.ts for the rules.
+  const {
+    deliveryOff,
+    isLocal,
+    hasShipment,
+    orderTerminal,
+    delivered,
+    fulfilmentActive,
+    canRebookCancelled,
+    canShip,
+    canCancel,
+    canSync,
+    bookingFailed,
+    shippedWithoutAwb,
+  } = resolveOrderFulfilment(detail);
+  const deliveryOffNotice = deliveryOff && detail ? deliveryOffOrderNotice(detail.status) : null;
   const pickupScheduled = Boolean(shipment?.pickupScheduledDate);
-  // A cancelled/refunded order (or a cancelled shipment) is terminal for fulfilment — no more
-  // ship/pickup/label/sync actions apply, even if an AWB was booked before cancellation.
-  const orderTerminal = ["CANCELLED", "REFUNDED"].includes(detail?.status ?? "");
-  const shipmentCancelled = shipment?.status === "CANCELLED";
-  // Delivered = the package physically reached the customer. Check the SHIPMENT status
-  // too, not just the order — the order can briefly lag behind the shipment (webhook
-  // ordering) and ship/pickup/label/cancel must not be offered on a delivered package.
-  const delivered = detail?.status === "DELIVERED" || shipment?.status === "DELIVERED";
-  const fulfilmentActive =
-    Boolean(detail) && !isLocal && !orderTerminal && !shipmentCancelled && !delivered;
-  // A cancelled shipment ends that booking, not the order: the order is still paid and
-  // live, so re-booking has to stay reachable. Pickup and label still need a live AWB and
-  // stay off `fulfilmentActive`; only shipping again is re-enabled here.
-  const canRebookCancelled =
-    Boolean(detail) && !isLocal && !orderTerminal && !delivered && shipmentCancelled;
-  // Admin can cancel up to and including SHIPPED (in transit). Once OUT_FOR_DELIVERY /
-  // DELIVERED / terminal, cancellation is no longer possible — mirrors the backend guard.
-  const cancellableStatuses = ["CONFIRMED", "PROCESSING", "SHIPPED"];
-  const canCancel =
-    Boolean(detail) && !delivered && cancellableStatuses.includes(detail?.status ?? "");
   const labelUrl = shipment?.shipmentLabelUrl ?? shipment?.labelUrl ?? null;
 
   // Pickup can be scheduled once an AWB is booked, regardless of provider.
@@ -568,20 +556,6 @@ export function AdminOrderFulfillmentPanel({
     !pickupWasScheduled &&
     detail?.status !== "DELIVERED";
   const canPrintLabel = fulfilmentActive && hasShipment;
-  const canShip = (fulfilmentActive || canRebookCancelled) && detail?.canShipNow === true;
-  // The courier rejected the last booking. Booking is asynchronous, so this is the only
-  // place the merchant can learn why no AWB arrived.
-  const bookingFailed = Boolean(detail?.shipmentBookingError) && !shipment?.awb;
-  // Reached SHIPPED without ever being booked — advanced by hand, so the courier never
-  // received it.
-  const shippedWithoutAwb =
-    detail?.status === "SHIPPED" && !shipment?.awb && detail?.isLocalDelivery !== true;
-  // Sync stays available on a DELIVERED shipment while the ORDER still lags behind —
-  // it is the manual repair path that promotes the order to DELIVERED.
-  const canSync =
-    hasShipment &&
-    detail?.shipment?.status !== "CANCELLED" &&
-    !(detail?.shipment?.status === "DELIVERED" && detail?.status === "DELIVERED");
 
   const runSyncStatus = async () => {
     if (!shipment?.id || busyAction) return;
@@ -593,13 +567,15 @@ export function AdminOrderFulfillmentPanel({
         `/admin/shipments/${shipment.id}/sync`,
         { method: "POST" },
       );
-      setSuccess(result.message);
-      if (result.synced) {
+      if (!result.synced) {
+        toast.info(result.message); // Nothing changed: already up to date, or a status we don't map.
+      } else {
+        setSuccess(result.message);
         notifyAdminDataChanged(["orders", "shipments", "dashboard"]);
         await loadDetail(selectedOrderId!);
       }
     } catch (err) {
-      setError(getApiErrorMessageWithHint(err));
+      setError(getAdminOrderErrorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -626,8 +602,9 @@ export function AdminOrderFulfillmentPanel({
               Cancel Order
             </DialogTitle>
             <DialogDescription>
-              This cannot be undone. The shipment is recalled (RTO if already in transit), items
-              are restocked, and prepaid payments are automatically refunded to the customer.
+              {deliveryOff
+                ? "This cannot be undone. Items are restocked and the payment is automatically refunded to the customer. Anything already handed over outside this store has to be sorted out with the customer directly."
+                : "This cannot be undone. The shipment is recalled (RTO if already in transit), items are restocked, and prepaid payments are automatically refunded to the customer."}
             </DialogDescription>
           </DialogHeader>
           <DialogBody className="flex flex-col gap-4">
@@ -725,9 +702,11 @@ export function AdminOrderFulfillmentPanel({
           ) : null}
         </div>
         <p className="mt-0.5 text-sm text-muted-foreground">
-          {isLocal
-            ? "Local pincode — you deliver this yourself. No courier is booked."
-            : "Book the courier, schedule pickup, then print the label."}
+          {deliveryOff
+            ? "This store does not deliver this order."
+            : isLocal
+              ? "Local pincode — you deliver this yourself. No courier is booked."
+              : "Book the courier, schedule pickup, then print the label."}
         </p>
       </header>
 
@@ -760,6 +739,12 @@ export function AdminOrderFulfillmentPanel({
             <div className="h-4 w-3/4 animate-pulse rounded bg-muted" />
             <div className="h-4 w-1/2 animate-pulse rounded bg-muted" />
           </div>
+        ) : null}
+
+        {deliveryOffNotice ? (
+          <Notice tone={orderTerminal ? "info" : "success"} title={deliveryOffNotice.title}>
+            {deliveryOffNotice.body}
+          </Notice>
         ) : null}
 
         {/* The courier's own reason for refusing the booking. Without this the merchant
@@ -806,7 +791,7 @@ export function AdminOrderFulfillmentPanel({
             cancelled our reference and the parcel was re-created and shipped from the
             courier's own dashboard. Without this the order stays "not booked" forever
             and the customer never gets tracking. */}
-        {canWrite && !detail?.isLocalDelivery && (((bookingFailed || shippedWithoutAwb) && fulfilmentActive) || canRebookCancelled) ? (
+        {canWrite && !isLocal && (((bookingFailed || shippedWithoutAwb) && fulfilmentActive) || canRebookCancelled) ? (
           <div className="rounded-lg border border-border bg-muted/30 p-3">
             {attachAwbOpen ? (
               <div className="flex flex-col gap-2">
@@ -881,12 +866,12 @@ export function AdminOrderFulfillmentPanel({
             {!hideOrderPicker ? (
               <>
                 <InfoChip label="Payment mode" value={sentenceCaseEnum(detail.paymentMode)} />
-                <InfoChip label="Order status" value={orderStatusDisplay(detail.status).label} />
+                <InfoChip label="Order status" value={orderStatusDisplay(detail.status, detail).label} />
                 <InfoChip label="Payment status" value={paymentStatusDisplay(detail.payment?.status).label} />
               </>
             ) : null}
             <InfoChip
-              label="COD / collection"
+              label={deliveryOff ? "Payment" : "COD / collection"}
               value={codCollectionCopy(
                 detail.paymentMode,
                 detail.payment?.status,
@@ -917,7 +902,7 @@ export function AdminOrderFulfillmentPanel({
                 </p>
               </div>
             ) : null}
-            {!isLocal ? (
+            {!isLocal && !deliveryOff ? (
               <>
                 <InfoChip
                   label="Can ship now"
@@ -964,13 +949,13 @@ export function AdminOrderFulfillmentPanel({
                 ) : null}
               </>
             ) : null}
-            {detail?.shippingChargeQuotedPaise != null && (
+            {!deliveryOff && detail?.shippingChargeQuotedPaise != null && (
               <InfoChip
                 label={isLocal ? "Local delivery fee quoted" : "Rate quoted at checkout"}
                 value={`₹${(detail.shippingChargeQuotedPaise / 100).toFixed(2)}`}
               />
             )}
-            {!isLocal ? (
+            {!isLocal && !deliveryOff ? (
               <>
             <InfoChip label="AWB" value={shipment?.awb ?? "Not booked yet"} mono />
             <InfoChip
@@ -1064,7 +1049,7 @@ export function AdminOrderFulfillmentPanel({
 
         {/* Primary action steps — hidden entirely once the order/shipment is terminal
             (cancelled/refunded): shipping, pickup and label no longer apply. */}
-        {isLocal ? null : fulfilmentActive ? (
+        {isLocal || deliveryOff ? null : fulfilmentActive ? (
           <div className="grid min-w-0 grid-cols-1 gap-2">
             <ActionButton
               step={1}
@@ -1152,7 +1137,9 @@ export function AdminOrderFulfillmentPanel({
                 disabled={busyAction !== null || !canCancel}
                 title={
                   canCancel
-                    ? "Cancels the order, recalls the shipment (RTO if in transit), restocks items, and auto-refunds prepaid payments"
+                    ? deliveryOff
+                      ? "Cancels the order, restocks items, and refunds the payment"
+                      : "Cancels the order, recalls the shipment (RTO if in transit), restocks items, and auto-refunds prepaid payments"
                     : "Order can no longer be cancelled at this stage"
                 }
                 variant="warning"
@@ -1168,7 +1155,11 @@ export function AdminOrderFulfillmentPanel({
               <SecondaryButton
                 icon={<Mail className="h-3.5 w-3.5" />}
                 label="Resend notification"
-                title="Resends the notification matching the order's CURRENT status (confirmed / shipped / out for delivery / delivered / cancelled) to the customer by email"
+                title={
+                  deliveryOff
+                    ? "Resends the notification matching the order's CURRENT status (confirmed / cancelled) to the customer by email"
+                    : "Resends the notification matching the order's CURRENT status (confirmed / shipped / out for delivery / delivered / cancelled) to the customer by email"
+                }
                 disabled={busyAction !== null}
                 onClick={() =>
                   runAction("retrigger", "/admin/orders/:id/notifications/retrigger", {

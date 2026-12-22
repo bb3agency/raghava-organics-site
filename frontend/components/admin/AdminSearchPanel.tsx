@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
+import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -35,6 +36,8 @@ import {
   type PaginatedResponse,
 } from "@/lib/admin-api";
 import { formatPaise } from "@/lib/admin-format";
+import { filterAdminNavForDelivery } from "@/lib/delivery-mode";
+import { useAdminDelivery } from "@/contexts/admin-delivery-context";
 import { cn } from "@/lib/utils";
 import { resolveProductImageUrl } from "@/lib/media-url";
 
@@ -244,10 +247,10 @@ const QUICK_ACTIONS: QuickAction[] = [
   },
 ];
 
-function matchQuickActions(query: string): QuickAction[] {
+function matchQuickActions(query: string, showShipments: boolean): QuickAction[] {
   const q = query.toLowerCase().trim();
   if (!q) return [];
-  return QUICK_ACTIONS.filter((action) =>
+  return filterAdminNavForDelivery(QUICK_ACTIONS, showShipments).filter((action) =>
     action.keywords.some((kw) => kw.includes(q) || q.includes(kw)) ||
     action.label.toLowerCase().includes(q) ||
     action.description.toLowerCase().includes(q),
@@ -257,6 +260,7 @@ function matchQuickActions(query: string): QuickAction[] {
 const DEBOUNCE_MS = 300;
 
 export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
+  const { showShipments } = useAdminDelivery();
   const router = useRouter();
   const api = useAuthenticatedApi();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -373,7 +377,7 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
     debounceRef.current = setTimeout(() => void search(val), DEBOUNCE_MS);
   }
 
-  const quickActions = query.trim() ? matchQuickActions(query) : [];
+  const quickActions = query.trim() ? matchQuickActions(query, showShipments) : [];
 
   // Build flat list of all result links for keyboard nav (quick actions first)
   const allItems: { href: string; label: string }[] = [];
@@ -622,8 +626,14 @@ export function AdminSearchPanel({ onClose }: AdminSearchPanelProps) {
                       >
                         <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border/50 bg-muted/40 overflow-hidden">
                           {img && img !== "/next.svg" ? (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img src={img} alt="" className="h-full w-full object-cover" />
+                            <Image
+                              src={img}
+                              alt={product.name}
+                              width={32}
+                              height={32}
+                              sizes="32px"
+                              className="h-full w-full object-cover"
+                            />
                           ) : (
                             <Box className="h-4 w-4 text-muted-foreground/50" />
                           )}
