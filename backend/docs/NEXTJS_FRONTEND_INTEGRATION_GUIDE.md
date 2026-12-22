@@ -28,9 +28,13 @@ Public, no auth. Returns only customer-safe fields:
 | `minOrderValuePaise` | DB `StoreSettings` | Block checkout below minimum (0 = none) |
 | `mobileOtpSignupEnabled` | DB `StoreSettings` | Show mobile OTP signup tab |
 | `couponsEnabled` | Backend `FEATURE_COUPONS_ENABLED` | Cart coupon UI, PDP promos |
-| `reviewsEnabled` | Backend `FEATURE_REVIEWS_ENABLED` | PDP reviews, homepage testimonials |
+| `reviewsEnabled` | DB `StoreSettings` (merchant toggle, Admin → Settings) | PDP reviews, homepage testimonials |
+| `returnsEnabled` | DB `StoreSettings` (merchant toggle, Admin → Settings) | Show/hide the return-request CTA on delivered orders (server also enforces) |
+| `deliveryEnabled` | Ops delivery switch | `false`: prepaid only, hide every shipping line, pincode gate and tracking promise (absent, never "Free"). Backend also sends `isCodEnabled`/`returnsEnabled` as `false`. If config cannot be loaded, assume **`true`** |
 | `wishlistEnabled` | Backend `FEATURE_WISHLIST_ENABLED` | Wishlist buttons |
 | `gstInvoicingEnabled` | Backend `FEATURE_GST_INVOICING_ENABLED` | Admin GST field visibility (also fetched client-side in admin panels) |
+
+For an existing order always use **`order.deliveryEnabled`** (on every order list and detail response), never this live flag: an order placed before the flip still ships, tracks and can be returned.
 
 **This repo wiring:**
 - RSC: `getPublicStoreConfig()` in `lib/storefront-settings.ts` with `next: { revalidate: 60 }`.
@@ -38,7 +42,7 @@ Public, no auth. Returns only customer-safe fields:
 - Provider: `StoreConfigProvider` in `app/(storefront)/layout.tsx`; hooks via `useStoreConfig()`.
 - **Fail-closed:** When fetch fails, `configAvailable: false` — disable COD, coupons, wishlist, and block checkout until config loads.
 
-**Invoice download (customer + admin):** Use `order.invoice?.hasPdf === true` from `GET /orders/:id` — not `gstInvoicingEnabled` and not a direct `pdfUrl` field.
+**Invoice download (customer + admin):** Show the CTA when the order is invoice-eligible — `order.invoice?.hasPdf === true` **or** status in `CONFIRMED`/`PROCESSING`/`SHIPPED`/`OUT_FOR_DELIVERY`/`DELIVERED` (storefront additionally gates on `useStoreConfig().gstInvoicingEnabled`). The authenticated download endpoints generate the PDF on demand when it is missing. Never read a direct `pdfUrl` field.
 
 **Admin nav:** Coupons and Reviews nav items are always shown so merchants can moderate/configure even when storefront modules are disabled via feature flags.
 
@@ -94,6 +98,7 @@ For any AI agent generating frontend code, enforce these constraints:
 7. Treat `PAYMENT_PROVIDER=noop` as dev-only, never production. For shipping, at least one provider's credentials (Delhivery and/or Shiprocket) must be configured in production — `SHIPPING_PROVIDER` env var is ignored; detection is credential-based.
 8. Treat shipment booking as manual-only admin action (`POST /api/v1/admin/orders/:id/ship`) and use backend ship-state fields (`canShipNow`, `shipBlockReason`, `shippingMode`) to drive button enablement and messaging.
 9. If frontend work reveals a reusable backend fix, classify it as template-worthy and follow the manual upstream command protocol in `docs/MASTER_DEPLOYMENT_PLAYBOOK.md` §3.2.2.
+10. **Respect the engine ↔ theme boundary (since `backend-core 0.1.62`).** The customer-facing **storefront + account theme** — all `app/(storefront)` pages except `checkout`, all `app/(account)` pages, and their presentation components (`components/{product,layout,storefront,marketing}/**` + the cart-page components) — is **per-client and excluded from core sync**; edit it freely in a client for that client's brand/layout. The shared **engine** (`lib`/`stores`/`hooks`/`actions`/`types`, `components/ui`, checkout + payment, admin & ops consoles, auth, root infra) is core — changes there must go through the template + release train. **Engine code must never import a theme file** (`check-theme-boundary.mjs` fails CI). Theme reads per-client config from the design layer (`lib/constants.ts`, `lib/content.ts`) and shared behaviour from the engine's `lib`/`stores`/`hooks`/`actions`.
 
 Before release sign-off, execute `docs/FRONTEND_AI_GO_LIVE_CHECKLIST.md` and attach it with `docs/BACKEND_GO_LIVE_CHECKLIST.md` in the deployment evidence package. The backend checklist must cover full environment-to-implementation parity for all required backend env groups, not only payment/shipping provider checks. It also includes audit-hardened gates: Nginx security headers verification, JSON schema `additionalProperties: false` enforcement, SLO alert test coverage, JWT fail-fast validation, script credential env var usage, and admin route rate-limit/load-shed guards.
 
@@ -104,7 +109,7 @@ For provider onboarding, frontend/public-vs-secret env boundaries, and key rotat
 Operational semantics to preserve in frontend behavior:
 - **Admin permission changes are token-issuance scoped.** If permissions are granted/revoked, force token refresh or logout/re-auth before expecting immediate UI/API permission changes.
 - **Admin refund status requests are deferred.** UI should show an in-progress/pending-refund state until worker/provider confirmation finalizes `REFUNDED`.
-- **A refund can fail and stay owed** (typically low Razorpay balance after settlement). Since 0.4.0 the backend retries automatically for ~3 days. The admin order detail carries `refundOwed` (`{ amountPaise, autoRetrying, lastError, lastFailedAt }` or null), so render it as a banner with **Retry refund** → `POST /admin/orders/:id/refund/retry` (`orders:refund`, idempotency key; 409 = nothing owed). The dashboard's `refundsOwed` count links to `/admin/orders?refund=owed`. Refund history rows have `fromStatus === toStatus`: label them as refund events, not statuses. Full flow: `docs/REFUND_LIFECYCLE.md`.
+- **A refund can fail and stay owed** (typically low Razorpay balance after settlement). Since 0.4.0 the backend retries automatically for ~3 days. The admin order detail carries `refundOwed` (`{ amountPaise, channel, autoRetrying, lastError, lastFailedAt }` or null). `channel: GATEWAY` → banner with **Retry refund** → `POST /admin/orders/:id/refund/retry` (`orders:refund`, idempotency key; 409 = nothing owed). `channel: MANUAL` (cash on delivery) → the merchant pays the customer, then **Record refund paid** → `POST /admin/orders/:id/refund/manual` `{ amountPaise, method, reference }` (idempotency key required, reuse it when retrying). The dashboard's `refundsOwed` count links to `/admin/orders?refund=owed`. Refund history rows have `fromStatus === toStatus`: label them as refund events, not statuses. Full flow: `docs/REFUND_LIFECYCLE.md`.
 - **Idempotency key collisions are now atomic-safe.** Backend uses CAS (Compare-And-Swap) patterns for idempotent request recording. Frontend can safely retry mutations with the same `Idempotency-Key` header on 503/504 errors; concurrent identical requests result in one execution, others return cached response (no double-charge).
 - **Concurrent mutation handling:** Backend state transitions are guarded by atomic checks (e.g., invite consumption, token refresh). If two users/requests race, one wins and the other receives `409 CONFLICT` with descriptive code. Frontend should handle `409` by refreshing state and retrying if appropriate, not blindly repeating the mutation.
 - **Audit chain lock contention:** Under very high concurrent ops activity, ops write endpoints may return `503 ops_audit_chain_lock_timeout`. Frontend should treat this as retryable after a short backoff (1–2 seconds), not a failure.
@@ -272,7 +277,8 @@ Use this matrix for both storefront and admin/ops frontend clients:
 | 404 | `NOT_FOUND` | Render not-found state/page; avoid destructive retries. |
 | 409 | `CONFLICT`, `INVALID_STATUS_TRANSITION`, `INSUFFICIENT_STOCK` | Refresh relevant state and show actionable conflict message. |
 | 409 | `CONFLICT` (identity boundary) | For admin/ops/customer signup/invite flows, show hard-stop "email already used in another account domain" guidance. |
-| 409 | `PRICE_CHANGED` | `POST /orders` / `POST /payments/prepare-checkout` only (backend-core 0.5.0). The cart is already re-priced; `error.details.items[] = { variantId, previousPricePaise, currentPricePaise }`. Reload cart + delivery quote, show a clear "prices changed" message and the new total; next submit uses a new idempotency key. Do not retry automatically (§6.3). |
+| 409 | `PRICE_CHANGED` | `POST /orders` / `POST /payments/prepare-checkout` only (backend-core 0.5.0). The cart is already re-priced; `error.details.items[] = { variantId, previousPricePaise, currentPricePaise }`, **empty** when the total moved because the coupon was removed or the delivery charge changed. Reload cart + delivery quote, show a clear "prices changed" message and the new total; next submit uses a new idempotency key. Do not retry automatically (§6.3). |
+| 409 | `DELIVERY_DISABLED` | COD chosen while delivery is off: reload store config and offer online payment. On an order action: the order was placed without delivery, so hide that action. |
 | 422 | `PINCODE_NOT_SERVICEABLE` | Block checkout continuation for that address and prompt alternate pincode/address. |
 | 429 | `RATE_LIMIT_EXCEEDED` | Show retry/backoff messaging; disable repeat actions for cooldown window. |
 | 500/502/503 | `INTERNAL_ERROR` and upstream failures | Show generic retry-safe error, record telemetry, and provide support escalation path. |
@@ -383,13 +389,18 @@ All privileged ops mutations require a second-factor OTP challenge:
 | `POST /ops/load-shed` | load-shed-change | ✅ Yes |
 | `POST /ops/system/restart` | system-restart | ✅ Yes |
 | `POST /ops/users/:id/deactivate` | user-deactivate | ✅ Yes |
-| `POST /ops/invites/:id/revoke` | invite-revoke | ✅ Yes |
+| `POST /ops/admin-users/:id/deactivate` | admin-user-deactivate | ✅ Yes |
+| `POST /ops/admin-users/:id/permissions` | admin-permissions-update | ✅ Yes |
+| `POST /ops/invites/:id/revoke`, `POST /ops/admin-invites/:id/revoke` | invite-revoke | ✅ Yes |
+| `POST /ops/delivery-mode` | delivery-mode | ✅ Yes |
+
+For actions on one user or invite, send its ID as `targetId` in `POST /ops/otp/request`: the code then works for that record only. A code authorises one request. Retry the **same** request with the same code on `503` with `details.hintKey: ops_audit_chain_lock_timeout` (`error.code` is `INTERNAL_ERROR`; use `isOpsAuditLockTimeout` in `frontend/lib/error-messages.ts`); ask for a new code after a `409` or a target/action mismatch.
 
 **OTP Challenge Pattern for Critical Operations:**
 ```typescript
 // 1. Request OTP challenge for specific action (body field is `action`, not actionType)
 const { challengeId } = await api.post('/ops/otp/request', {
-  action: 'system-restart'  // config-save | load-shed-change | user-deactivate | invite-revoke
+  action: 'system-restart'  // config-save | load-shed-change | user-deactivate | invite-revoke | delivery-mode
 });
 // OTP is sent to ops user's email
 
@@ -422,9 +433,9 @@ await api.post('/ops/config/save', {
 - Store `ops_session` cookie is automatic (httpOnly) — no manual handling needed
 - For critical operations, always implement the 2-step OTP flow
 - Show loading states during OTP email delivery (can take 2-5 seconds)
-- Handle OTP expiration (300s) with countdown timer in UI
-- On OTP failure (401), show remaining attempts (max 5)
-- After 5 failed attempts, challenge is locked — user must request new OTP
+- Handle OTP expiration (600s, use the returned `expiresAt`) with countdown timer in UI
+- On OTP failure (401), show remaining attempts (max 3)
+- After 3 failed attempts, challenge is locked — user must request new OTP
 
 #### 4.2.2 Ops Endpoint Reference
 
@@ -441,7 +452,7 @@ Use the following backend routes when building a dedicated ops frontend (or ops 
 - Protected routes: all other `/ops/*` pages. Layout must call `GET /ops/session` with `credentials: 'include'`; on `401`, redirect to `/ops/login`.
 - Console chrome (nav links + sign out) appears only when `GET /ops/session` succeeds. Reference implementation: `OpsRootLayout` + `OpsConsoleShell` in the client frontend.
 
-- `GET /ops/session` — bootstrap operator profile + permissions + MFA/IP posture
+- `GET /ops/session` — bootstrap operator profile + permissions + IP allowlist status (`clientIp`, `ipAllowlistStatus`, `ipAllowlistEnforced`)
 - `GET /ops/config/overview` — per-key metadata (present, placeholder, mutableViaOps, runtimeSource)
 - `GET /ops/config/stored` — DB-backed config rows. Items shape: `{ domain, key, maskedValue, plaintextValue, keyVersion, requiresRestart, updatedAt }`. `plaintextValue` is **required** and returned for **every** active row, including real cryptographic secrets (`_SECRET`, `_TOKEN`, `_PASSWORD`, `_API_KEY`, `_AUTH_KEY`, `_APP_SECRET`). This is a deliberate operator-UX policy for the Ops console (gated by ops login + email OTP for writes, fail-closed `ops:read`/`ops:write`, audit chain logging) so operators can see and edit saved values without needing an external vault. Use `plaintextValue` to prefill every form input. The still-exported `isOpsConfigSecretKey()` predicate (in `ops-config-contract.ts`, mirrored by frontend `isSecretKey()`) is used by the editor only to pick `<input type="password">` rendering with an eye toggle for secret-classified keys — the rendered DOM stays bullet-masked until the operator opts to peek. `maskedValue` is still returned alongside for summary/list views.
 - `POST /ops/config/validate` — dry-run draft values before save
@@ -454,11 +465,13 @@ Use the following backend routes when building a dedicated ops frontend (or ops 
 - `POST /ops/invites/cleanup-expired` — cleanup expired unconsumed invites
 - `GET /ops/load-shed` — fetch current runtime load-shed mode
 - `POST /ops/load-shed` — apply load-shed mode change immediately (requires OTP `challengeId` + `otpCode`, returns `{ mode, updated: true }`)
+- `GET /ops/delivery-mode` / `POST /ops/delivery-mode` — read or flip the delivery switch (OTP action `delivery-mode`; show `openDeliveryOrders` before confirming)
 - `POST /ops/invites/:inviteId/revoke` — revoke pending invite (requires OTP `challengeId` + `otpCode`)
 - `POST /ops/users/:opsUserId/deactivate` — deactivate ops user account (requires OTP `challengeId` + `otpCode`)
 - `GET /ops/audit/logs` — paginated operational audit timeline for UI history views
 - `GET /ops/queues` — Bull Board UI (new tab; requires `ops_session` cookie on API host)
 - `GET /ops/queues/dlq/summary` — DLQ card data: `{ total, bySourceQueue }` where `bySourceQueue` maps source queue name → job count (do not use `byQueue`)
+- `GET /ops/queues/dlq/entries?page&limit` and `POST /ops/queues/dlq/entries/:id/replay` — list of jobs that gave up, and replay (`ops:write`). Show Replay only for `status: "REPLAYABLE"`; otherwise show `note`. A `409` message is safe to show as it is.
 - `POST /ops/system/restart` — schedule a process restart (`ops:write`); body: `{ delayMinutes, challengeId, otpCode }` (requires OTP; `delayMinutes: 0` = now, up to 1440); returns `{ jobId, scheduledFor }`. Use after `POST /ops/config/save` when `requiresRestart: true` is returned. **There is no automatic restart prompt** — the UI must surface this manually (banner + link to `/ops/system`). VPS operators can equivalently run `docker compose -p <client-id> up -d backend workers`.
 
 For full operational setup and security requirements, follow `docs/OPS_CONTROL_PLANE_GUIDE.md`.
@@ -478,6 +491,32 @@ For full operational setup and security requirements, follow `docs/OPS_CONTROL_P
 - Managed via `PATCH /api/v1/admin/settings/notifications` (admin JWT) — no merchant admin UI surface
 
 **Rationale:** Provider infrastructure gates (which channels can work) belong in ops. Merchants set these once at go-live and rarely change them. Consolidating to ops reduces confusion between infrastructure-layer controls and app-layer routing.
+
+### 4.3.1 Per-admin new-order alerts (2026-07-04)
+
+Each admin can personally opt in to be notified when a customer places an order,
+on their choice of channels — this is a **per-admin** setting, unrelated to the
+store-wide per-template routing above.
+
+- **UI:** Admin → Settings → Notifications → "Notify me about new orders"
+  (AdminMyOrderAlertsPanel) — toggle + EMAIL / WHATSAPP / SMS checkboxes,
+  saved instantly per change.
+- **API:** GET/PATCH /api/v1/admin/me/notification-preferences — self-service
+  (any active admin JWT; deliberately NO adminPermissionGuard, exempted in the
+  route-discipline check). Backend rejects enabling with zero channels, EMAIL
+  without an account email, or WhatsApp/SMS without a phone on the admin account.
+- **Dispatch:** on every order confirmation (PREPAID capture + COD — both flow
+  through the order-processing worker), an AdminNewOrder notification fans out
+  to each opted-in admin on exactly their selected channels (direct
+  send-email/send-whatsapp/send-sms jobs — NOT send-primary, since the
+  channel choice is per-admin, not per-template).
+- **Templates:** AdminNewOrder exists in the email renderer, the SMS registry,
+  and the WhatsApp registry (admin_new_order, 4 params — see
+  docs/WHATSAPP_TEMPLATE_REGISTRY.md; the Meta template must be approved
+  before the WhatsApp channel delivers).
+- **Removed:** the legacy store-contact "order shipped" alert
+  (enqueueMerchantShipmentNotifications) — admins no longer get notified about
+  shipments they booked themselves.
 
 ---
 
@@ -504,7 +543,7 @@ Storefront rendering model (`TRD.md` §12.1): use ISR patterns (`generateStaticP
 
 - `GET /cart`, `POST /cart/items`, `PATCH /cart/items/:id`, `DELETE /cart/items/:id`, `DELETE /cart`, `POST /cart/merge` (**after login**), `POST /cart/coupon`, `DELETE /cart/coupon`
 - `POST /cart/check-pincode` (public) — `{ pincode }`
-- `GET /cart/delivery-rates?pincode=<6-digit>&paymentMode=PREPAID|COD` — authenticated cart + destination; **`paymentMode` defaults to `PREPAID`**; COD quotes may differ from prepaid. On error (`503`, `422`, etc.) show shipping unavailable — **never** display a false “Free” fallback.
+- `GET /cart/delivery-rates?pincode=<6-digit>&paymentMode=PREPAID|COD` — authenticated cart + destination; **`paymentMode` defaults to `PREPAID`**; COD quotes may differ from prepaid. On error (`503`, `422`, etc.) show shipping unavailable — **never** display a false “Free” fallback. When the merchant has GST billing on, the response also carries optional `taxBreakup { gstBillingEnabled, isInterState, taxableAmountPaise, cgstPaise, sgstPaise, igstPaise }` — the GST **included** in the GST-inclusive goods total (items − discount; shipping is untaxed), classified intra/inter-state server-side from the store pickup pincode vs the delivery pincode. Render it as an informational "included in total" card (see `CheckoutForm`); never add it on top of the total, and treat absence as "don't show tax rows".
 - `GET /store/config` (public) — runtime storefront flags + COD/min order (see §1.2). No auth.
 
 ### 5.4 Reviews (`§7.7`) — if `FEATURE_REVIEWS_ENABLED`
@@ -531,13 +570,15 @@ When `FEATURE_REVIEWS_ENABLED=false`, `/reviews/recent` and `/reviews/product/:s
 - `POST /payments/retry` — PREPAID only; retry for `PAYMENT_FAILED` orders (order must exist from old flow); returns `400 VALIDATION_ERROR` for COD orders. `initiate`/`retry` reuse the existing Razorpay order while the amount is unchanged (backend-core 0.5.0), so an open modal or second tab still matches
 - `GET /orders/:id` — **own orders only**; response includes `paymentMode` field; **filters out `PENDING_PAYMENT` and `PAYMENT_FAILED` orders on customer pages** (only CONFIRMED+ visible)
 - `GET /orders/:id/invoice.pdf` — authenticated customer invoice PDF download (attachment response)
+- `GET /orders/:id/credit-notes/:creditNoteNumber/pdf` — authenticated credit-note PDF download. The order response lists `creditNotes[]` as `{ creditNoteNumber, originalInvoiceNumber, reason, amountPaise, issuedAt }`, one per refund (`downloadCustomerCreditNotePdf` in `lib/orders-api.ts`)
 - `POST /orders/:id/cancel` — **customer:** only from `CONFIRMED` or `PROCESSING`; enforces `cancellationWindowHours` from store settings; enqueues shipment cancel when AWB exists
 - `POST /orders/:id/return-requests` — create return request for `DELIVERED` orders; body: `{ items: [{ orderItemId, quantity, reason? }], reason }`
+  Refused with `409 DELIVERY_DISABLED` when `order.deliveryEnabled` is `false`.
 - `GET /shipping/track/:awb` — tracking for **customer-owned** orders only
 
 Invoice response contract notes:
 - Order payload invoice metadata now uses `invoice.hasPdf` (boolean) instead of exposing direct `pdfUrl`.
-- Frontend should show download CTA only when `invoice?.hasPdf === true`.
+- Frontend shows the download CTA when `invoice?.hasPdf === true` **or** the order status is invoice-eligible (`CONFIRMED`/`PROCESSING`/`SHIPPED`/`OUT_FOR_DELIVERY`/`DELIVERED`, storefront gated on `gstInvoicingEnabled`); the download endpoints generate the PDF on demand when missing.
 - Admin invoice download uses `GET /api/v1/admin/orders/:id/invoice.pdf` with standard admin auth/permissions.
 
 **COD flow:** when `paymentMode: 'COD'` is sent, the backend checks `isCodEnabled` in store settings, skips the Razorpay payment step, and returns the order already in `CONFIRMED` status. Do **not** call `/payments/initiate` for COD orders — it will fail with `VALIDATION_ERROR`. After COD create, backend enqueues **`process-order-update`** (worker) so **OrderConfirmed** email + invoice generation match the PREPAID path.
@@ -567,6 +608,21 @@ UI should treat these as authenticated customer-only resources and apply the sam
 ---
 
 ## 6. Checkout sequences
+
+### 6.0 Shipping box dimensions — cartonization (backend-core 0.1.9+)
+
+Courier rate quotes and AWB bookings send the **real shipping box** dimensions, computed by `backend/src/common/shipping/cartonize.ts`, because couriers bill **volumetric weight = L × W × H ÷ 5000** (charged as `max(dead weight, volumetric weight)`).
+
+- **Inputs:** each order item's per-variant box dimensions — `ProductVariant.weight / packageLengthCm / packageWidthCm / packageHeightCm / keepUpright`. These are editable in the admin product editor (add **and** edit rows). Missing dims fall back to a default unit box, so accuracy depends on setting them. **Units are centimetres** throughout (the volumetric divisor 5000 is cm³/kg).
+- **`keepUpright` (backend-core 0.1.13+):** mark fragile / "this side up" / liquid variants upright so the packer only rotates them about their vertical axis (configured height stays the height). Other items are packed in their stable flat orientation (largest face down, smallest dimension vertical, stacked upward) — matching how parcels are really packed, so the box is realistic and never under-sized.
+- **Box selection:** if the merchant has configured carton sizes (admin → Settings → Shipping → **Box Presets**, `GET/PATCH /admin/settings/box-presets`), the engine 3D-packs the items and picks the **smallest preset they physically fit into**. If none is configured or none fits, it computes a **bounding box** around the items. Either way it adds **+1 cm** safety padding (backend-core 0.1.13+; was +2 cm).
+- **Selection:** minimum volume, tie-broken by smallest footprint then smallest longest side — so equal-volume packs resolve to the realistic stacked box (e.g. 15×10×6, not 15×15×4).
+- **Quote == billed:** the cart delivery-rate quote and the AWB worker use the **same** `cartonize` engine, so the rate shown to the customer matches what the courier bills.
+- **Packaging weight (backend-core 0.1.61+):** couriers weigh the SEALED parcel, so every quote and AWB booking now includes the packaging weight (carton + tape + void fill) on top of item dead weight. Resolution order: per-preset `boxWeightGrams` (merchant weighed the carton) → store-level flat override (`packagingWeightGrams` on `GET/PATCH /admin/settings/box-presets`) → automatic surface-area estimate (`2(LW+LH+WH) × 0.055 g/cm² + 40 g`; a 24×21×9 carton ≈ 140 g). Without this, parcels near a 0.5 kg slab boundary were re-billed a higher slab at the hub on every shipment.
+- **Weight units per provider:** the manifest weight is sent in **grams to Delhivery** (`cmu/create.json`, same unit as its rate API's `cgm`) and **kg to Shiprocket** — fixed in 0.1.61; kilograms sent to Delhivery previously declared parcels at ~0 gm.
+- **Slab-edge guard (quotes only):** both providers bill in 0.5 kg slabs. When the computed chargeable weight lands within 50 g below — or exactly on — a 500 g boundary, the QUOTE weight is bumped just past the boundary (a hub re-weigh almost always tips such parcels over). The manifest still declares the true computed weight.
+- **Admin order detail (`GET /admin/orders/:id`)** returns `packingBox` (`{ lengthCm, widthCm, heightCm, weightGrams, packagingWeightGrams, source, boxName }`) — `weightGrams` is the full sealed-parcel weight; `packagingWeightGrams` is its packaging portion — so the merchant sees the recommended carton and the exact weight declared to the courier. Render it on the order detail page (the admin storefront shows a "Packing box" card).
+- **Frontend impact:** none on the checkout request shape — dimensions/weights are computed server-side. Ensure variant dimensions are captured in the product editor; surface the Box Presets panel (now with per-preset box weight + flat packaging-weight override) under shipping settings.
 
 ### 6.1 Razorpay (PREPAID) sequence — New flow (no DB order until payment succeeds)
 
@@ -607,7 +663,7 @@ These live in core files (`lib/**`, `components/checkout/**`, `app/(storefront)/
 | Concern | Rule | Where |
 | --- | --- | --- |
 | Customer API calls | Every customer call goes through `storefrontApiClient`: 401 → single-flight refresh → one retry with the **same** idempotency key; session cleared if refresh fails | `lib/storefront-api-client.ts`, wired in `stores/auth.ts` |
-| Idempotency keys | Keys are kept per request fingerprint (`buildCheckoutFingerprint` = payment mode + payload, **not** the local cart). An identical retry after a retryable failure (timeout, network, 5xx/503, 409 "already processing") reuses the keys, so a timed-out COD order replays instead of failing with "Cart is empty". A 4xx is final; the next submit gets new keys | `resolveSubmitAttemptKeys`, `settleSubmitAttemptKeys`, `isRetryableCheckoutError` in `lib/checkout-submit.ts` |
+| Idempotency keys | Keys are kept per request fingerprint (`buildCheckoutFingerprint` = payment mode + payload, **not** the local cart). An identical retry after a retryable failure (timeout, network, 5xx/503, 409 `CONFLICT` with `details.hintKey: "request_in_progress"`) reuses the keys, so a timed-out COD order replays instead of failing with "Cart is empty". Any other 4xx, including every other `CONFLICT`, is a refusal; the next submit gets new keys (a 429/401 after an unknown outcome keeps them). See `ROUTE_SURFACE_COMPLETE_REFERENCE.md` §Idempotency | `resolveSubmitAttemptKeys`, `settleSubmitAttemptKeys`, `isRetryableCheckoutError` in `lib/checkout-submit.ts` |
 | confirm-prepaid retry | `confirmWithRetry` retries with backoff (1 s, 2.5 s) using the same payload + key. A captured payment whose confirm call failed is no longer dropped | `lib/checkout-submit.ts` |
 | `PRICE_CHANGED` (409) | `isPriceChangedError` / `getPriceChangedItems`; `refreshAfterPriceChange` reloads cart + delivery quote (never throws) so the new total shows before the customer pays | `lib/checkout-submit.ts`, `components/checkout/CheckoutForm.tsx` |
 | Cancelled-after-payment order | `confirm-prepaid` can return `CANCELLED`, and a `CONFIRMED` prepaid order can be cancelled shortly after if post-capture stock deduction fails. `resolveCheckoutOutcome` returns `placed` / `not-completed` / `pending`; for `not-completed` the success page says the payment was received, the order could not be completed and a full refund has started (5–7 working days, `getNotCompletedCopy`). `shouldTrackPurchase` fires PURCHASE only for `placed`. Never show "Order placed" for a `CANCELLED`/`REFUNDED` order | `lib/checkout-outcome.ts`, `app/(storefront)/checkout/success/page.tsx` |
@@ -694,7 +750,7 @@ Backend bootstrap toggles (`ECOM_MASTER.md` §12.2, `.env.example`):
 
 **Storefront + admin GST visibility (runtime — preferred):**
 
-Fetch **`GET /api/v1/store/config`** (§1.2). Fields `couponsEnabled`, `reviewsEnabled`, `wishlistEnabled`, `gstInvoicingEnabled` mirror the backend `FEATURE_*` flags. `isCodEnabled` and `minOrderValuePaise` come from DB `StoreSettings`.
+Fetch **`GET /api/v1/store/config`** (§1.2). Fields `couponsEnabled`, `wishlistEnabled`, `gstInvoicingEnabled` mirror the backend `FEATURE_*` flags. `isCodEnabled`, `minOrderValuePaise`, `reviewsEnabled` and `returnsEnabled` come from DB `StoreSettings` (merchant toggles).
 
 **Legacy build-time keys (`frontend/.env.example`):** `NEXT_PUBLIC_FEATURE_*` — not authoritative in this repo; kept for backward compatibility only.
 
@@ -731,8 +787,8 @@ Prefix all paths with **`/api/v1/admin`**. All require **ADMIN JWT** + permissio
 
 | Admin UI module | API | Operator capability |
 | --- | --- | --- |
-| **Overview / KPIs** | `GET .../dashboard/kpis` (`period`, custom `from`/`to`) | Today / 7d / 30d / custom revenue and order KPIs |
-| **Sales chart** | `GET .../dashboard/sales-chart` (`granularity`) | Hour / day / week trends |
+| **Overview / KPIs** | `GET .../dashboard/kpis` (`period`, custom `from`/`to`) | Today / 7d / 30d / custom revenue and order KPIs. The named periods are whole business days (IST), today included |
+| **Sales chart** | `GET .../dashboard/sales-chart` (`granularity`) | Hour / day / week trends. Bucket keys are store time (IST): `2026-10-05`, `2026-10-05T14`; weeks start on Monday |
 | **Top products** | `GET .../dashboard/top-products` (`limit`) | Best sellers slice |
 | **Product list** | `GET .../products` | Paginated catalogue management |
 | **Product create / edit** | `POST .../products`, `GET/PATCH .../products/:id`, `DELETE .../products/:id`, `DELETE .../products/:id/permanent` | Full lifecycle; PATCH/POST support `isActive`, `isFeatured`, `metaDescription` (short SEO text, max 500). **`DELETE .../:id`** = **Deactivate** (soft — reversible). **`DELETE .../:id/permanent`** = irreversible hard delete (`409` if orders/reviews). UI: `AdminProductEditor.tsx`, `AdminProductsList.tsx`, row menu `AdminRowActionsMenu.tsx`. Create form requires **Category**, **URL Slug**, variants. |
@@ -997,13 +1053,15 @@ This pattern applies to **all** authenticated client-component fetches: addresse
 | `POST /ops/system/restart` | Before scheduling restart | `system-restart` |
 | `POST /ops/users/:id/deactivate` | Before deactivating ops user | `user-deactivate` |
 | `POST /ops/admin-users/:id/deactivate` | Before deactivating merchant admin | `admin-user-deactivate` |
+| `POST /ops/admin-users/:id/permissions` | Before changing a merchant admin's permissions | `admin-permissions-update` |
 | `POST /ops/invites/:id/revoke` | Before revoking invite | `invite-revoke` |
+| `POST /ops/delivery-mode` | Before turning delivery on or off | `delivery-mode` |
 
 **OTP Request Pattern:**
 ```typescript
 // Step 1: Request challenge
 const { challengeId } = await api.post('/ops/otp/request', {
-  action: 'system-restart' // Must match the operation (config-save | load-shed-change | user-deactivate | invite-revoke)
+  action: 'system-restart' // Must match the operation (config-save | load-shed-change | user-deactivate | invite-revoke | delivery-mode)
 });
 
 // Step 2: User receives OTP via email (10 min expiry, 3 max attempts per challenge)
@@ -1021,7 +1079,8 @@ await api.post('/ops/system/restart', {
 - `401 UNAUTHORISED` → Invalid OTP, show remaining attempts
 - After 3 failures → Challenge locked, request new OTP
 - `429 RATE_LIMIT_EXCEEDED` → Backoff and retry
-- `503 ops_audit_chain_lock_timeout` → Retry after 1-2 seconds
+- `503` with `hintKey: ops_audit_chain_lock_timeout` → Retry the same request with the same code after 1-2 seconds
+- `403` with `hintKey: ops_ip_not_allowed` → The network is not on the operator's allowlist
 
 ### 10.4 Security headers — backend-enforced AND frontend `next.config.ts`
 

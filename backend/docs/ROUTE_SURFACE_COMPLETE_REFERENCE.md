@@ -29,7 +29,7 @@ All POST/PATCH/DELETE routes that mutate state support the `Idempotency-Key` hea
 **How it works:**
 1. Client generates a unique key (e.g., `crypto.randomUUID()`) for each distinct user intent
 2. Client sends `Idempotency-Key: <key>` header with the mutation request
-3. Backend records the key with request payload hash — retries with same key + same payload return cached response
+3. Backend records the key with request payload hash — retries with same key + same payload return cached response (see *What is stored*)
 4. Retries with **different payload** return `409 CONFLICT` — prevents accidental parameter changes on retry
 
 **Key lifetime:** 24 hours (cached responses expire after this)
@@ -41,7 +41,17 @@ All POST/PATCH/DELETE routes that mutate state support the `Idempotency-Key` hea
 
 **Response header on replay:** `Idempotent-Replayed: true`
 
-**Reuse vs new key (frontend rule, since 0.5.0):** a retry of the *same* request (timeout, network drop, 5xx/503, 401 refresh-and-retry, 409 "already processing") must send the **same** key, so the backend replays the first result instead of executing twice. Generate a new key only for a new user action or a changed payload. A 4xx answer (`VALIDATION_ERROR`, `PRICE_CHANGED`, …) is final for its key; the corrected next submit needs a new key. Storefront implementation: `frontend/lib/checkout-submit.ts` (`resolveSubmitAttemptKeys` / `settleSubmitAttemptKeys`, keyed by `buildCheckoutFingerprint`) and `frontend/lib/storefront-api-client.ts`.
+**What is stored:** a success and a final refusal (`VALIDATION_ERROR`, `PRICE_CHANGED`, `INSUFFICIENT_STOCK`, …) are replayed for 24 hours, and a replay never runs the action again. A 5xx, a `409 CONFLICT` refusal ("another refund is not finished yet", "changed concurrently, please retry") and a `429` raised by the action are **not** final: the same key with the same payload runs the action again.
+
+**Telling the two 409 `CONFLICT` answers apart:** read `error.details.hintKey`, never the message.
+
+| `hintKey` | Meaning | Key for the next try |
+|---|---|---|
+| `request_in_progress` (`retryable: true`, `retryAfterSeconds: 2`) | The same request is still running, its result is unknown | the **same** key |
+| `state_conflict`, or any other specific hint | Refused, nothing happened | a **new** key |
+| `request_failed` or missing | Backend from before this rule: cannot be told apart | the **same** key (safe) |
+
+**Reuse vs new key (frontend rule):** a retry of the *same* request (timeout, network drop, 5xx/503, 401 refresh-and-retry, 409 `request_in_progress`) must send the **same** key, so the backend replays the first result instead of executing twice. After such an unknown outcome, a `429` or `401` does not release the key either: both are answered before the key is looked up. Generate a new key only for a new user action, a changed payload, or after a refusal. Storefront implementation: `isRetryableCheckoutError` / `keepsIdempotencyKey` in `frontend/lib/checkout-submit.ts`, used by `settleSubmitAttemptKeys` and by `createRetryableAction` (`frontend/lib/retryable-action.ts`); 401 refresh in `frontend/lib/storefront-api-client.ts` and `frontend/lib/authenticated-api.ts`.
 
 **Usage examples:**
 - Creating an order: `POST /api/v1/orders` — prevents duplicate orders on network retry
@@ -105,6 +115,32 @@ Latest merchant-approved reviews for storefront social proof (homepage testimoni
 ### `GET /api/v1/reviews/product/:slug`
 Paginated approved reviews for a product. Public — no auth needed.
 
+### `GET /api/v1/gallery`
+Storefront photo gallery. Returns `{ enabled, items }` — `enabled` mirrors `StoreSettings.galleryEnabled`, and when it is off the route still answers 200 with an empty `items` array rather than 404, so the page can render its own "coming soon" state without branching on status codes. Items are **active only**, ordered newest-first by `timelineDate` with the merchant's manual `sortOrder` as the tie-break within a date.
+
+Each item carries `imageUrl`, `caption`, `altText`, `sortOrder`, `isActive`, plus (since backend-core 0.1.99): `capturedAt` (nullable — the date the photo was TAKEN, entered by the merchant), `timelineDate` (**server-computed** `capturedAt ?? createdAt`; the storefront timeline groups by this and must not re-derive the fallback, or clients would disagree with the server's own ordering), and `width`/`height` (intrinsic pixels read from the image header at upload; null for photos uploaded before 0.1.99, where the layout falls back to 4:3).
+
+---
+
+## 1a. Admin gallery routes (`gallery:write` via `settings:write`)
+
+### `GET /api/v1/admin/gallery`
+All gallery images including hidden ones (`isActive: false`), same ordering as the public route. Admin-only.
+
+### `POST /api/v1/admin/gallery`
+Multipart upload (`file`, optional `caption`, `altText`, `capturedAt`). Stores the image via the media pipeline and reads its intrinsic dimensions from the file header — an unparseable or exotic image simply stores null dimensions rather than failing the upload. A `capturedAt` that does not parse, or that lies in the future, is a **400** (a future date would otherwise pin the photo to the top of the timeline forever).
+
+> **Nginx:** like every multipart route, this must be present in the upload-exemption regex or it fails at the proxy with a 500 and no API log line. See `CLIENT_VPS_SETUP_GUIDE.md`.
+
+### `PATCH /api/v1/admin/gallery/:id`
+Update `caption`, `altText`, `isActive`, `sortOrder`, or `capturedAt`. Passing `capturedAt: null` clears it, and the timeline falls back to the upload date.
+
+### `DELETE /api/v1/admin/gallery/:id`
+Hard-deletes the image row and its stored object.
+
+### `PATCH /api/v1/admin/gallery/reorder`
+Takes `orderedIds` — the FULL list in the desired order. Manual order is a tie-break *within* a timeline date, not a global override: it cannot lift an old photo above a newer one on the storefront timeline.
+
 ---
 
 ## 2. Customer auth routes
@@ -126,6 +162,14 @@ Verifies OTP **and** creates a new customer account simultaneously (phone-first 
 
 ### `POST /api/v1/auth/register`
 Email+password registration for customers. Returns `{ accessToken, user }`. Sets HTTP-only `refresh_token` cookie. Idempotent. Emails are normalized to lowercase before storage and lookup.
+
+### `POST /api/v1/auth/check-identifier`
+
+Tells the login form whether an email or phone is registered: `{ exists, identifierType }`. It is only a hint.
+
+- **`exists: true` does not prove an account.** After 60 unknown identifiers in an hour from one address, the answer is `true` for everyone at that address, without a lookup. The form carries on to the code or password step, which answers the same way for registered and unregistered identifiers. A visitor without an account is then not told "not registered" until the hour is over.
+- **Proxy, internal and Cloudflare addresses** stand for every visitor, so their count is 10 per minute instead. In production the API logs a warning: check `TRUSTED_PROXY_ALLOWLIST_CIDR`.
+- **Rate limit:** per identifier and address, so one visitor cannot use up another's.
 
 ### `POST /api/v1/auth/login`
 Email+password login. Returns `{ accessToken, user }`. Sets refresh cookie.
@@ -217,7 +261,13 @@ All require **customer JWT** (`Authorization: Bearer <token>`). Rate-limited by 
 Returns current customer's profile: name, email, phone, createdAt.
 
 ### `PATCH /api/v1/users/me`
-Update name, email, or phone on the customer's own profile.
+Update **name only** (`firstName`, `lastName`) on the customer's own profile. `email` and `phone` are **not accepted** — the schema is `additionalProperties: false`, so sending them is a `400`. They are login/recovery identifiers, and an access token proves possession of a session, not ownership of the value being set; accepting them allowed account takeover (pentest F-1, fixed 2026-08-15). Use the verified change flow below.
+
+### `POST /api/v1/users/me/identifier/change/request`
+Start a verified change of a login identifier. Customer JWT. Body: `{ type: 'email' | 'phone', newValue: string | null }` (`null` removes a mobile number; email removal is rejected). Sends a confirmation code to the identifier **already on the account** — the ownership proof an attacker with a stolen token cannot read — and, when setting a new value, a second code to that value so a typo cannot hand recovery to a stranger's mailbox. A phone-only account confirms by SMS and vice-versa. Nothing is written. Returns masked targets only (`me••@example.com`), never full identifiers. `409` if the value belongs to another account, `429` inside the 60-second resend cooldown, `400` for a no-op change or removing the last sign-in method.
+
+### `POST /api/v1/users/me/identifier/change/verify`
+Complete the change. Body: `{ type, currentOtp, newOtp? }` (`newOtp` omitted only when removing). Both codes must match; 5 wrong attempts destroy the challenge (`429`). On success the identifier is written, **every refresh session is revoked** (an attacker riding a stolen token loses it too — the client must send the user back to sign-in), the conflict is re-checked at commit time (`409`), and an `AccountIdentifierChanged` security email goes to the previous address. Challenges expire after 10 minutes.
 
 ### `GET /api/v1/users/me/addresses`
 List all saved addresses for the customer. Supports pagination.
@@ -270,8 +320,14 @@ Check if a pincode is serviceable. Body: `{ pincode }`. Returns `{ serviceable }
 ### `GET /api/v1/cart/delivery-rates`
 Get delivery rate estimates for the cart. Query: `pincode` (required), `paymentMode` (optional, `PREPAID` | `COD`, default `PREPAID`). Multi-provider: checks serviceability across all configured providers, quotes each serviceable (or transiently-errored) provider, and returns the cheapest by true cost. `PINCODE_NOT_SERVICEABLE` (422) fires only when every provider explicitly reported the pincode not-serviceable; if providers were serviceable/unknown but no rate could be fetched, a 503 is returned instead. COD and prepaid quotes may differ.
 
+**While delivery is off** the answer is still a valid quote: `shippingCharge: 0`, the same `taxBreakup`, and no provider call. `estimatedDays` is a required field and carries a placeholder `1`; do not show it. `POST /cart/check-pincode` reports every pincode serviceable.
+
+When the merchant has GST billing enabled, the response also carries `taxBreakup` `{ gstBillingEnabled, isInterState, taxableAmountPaise, cgstPaise, sgstPaise, igstPaise }` — the GST carved OUT of the GST-inclusive GOODS total (items − discount) using the same math as the invoice PDF, so checkout and invoice always reconcile. `taxable + CGST + SGST + IGST === goods total`, which never changes; **delivery/shipping is untaxed and excluded from the tax base** (merchant policy 2026-08-10). Intra vs inter-state is classified from the admin pickup pincode vs the buyer's pincode (3-digit PIN-prefix dataset, `@common/gst/pincode-state`; typed state names only disambiguate shared prefixes or act as fallback). Absent when GST billing is off, and omitted (never an error) if breakup computation fails — a tax display must not block a quote.
+
 ### `GET /api/v1/store/config`
 Public runtime storefront configuration. No auth. Returns `isCodEnabled`, `minOrderValuePaise`, `mobileOtpSignupEnabled`, merchant toggles (`reviewsEnabled`, `returnsEnabled`), and mirrors of backend `FEATURE_*` flags (`couponsEnabled`, `wishlistEnabled`, `gstInvoicingEnabled`). Does not expose GSTIN or secrets.
+
+`deliveryEnabled` mirrors the ops delivery switch. While it is `false`, `isCodEnabled` and `returnsEnabled` are always `false`, whatever the merchant toggles say.
 
 ---
 
@@ -282,10 +338,14 @@ All require **customer JWT**. Rate-limited by `checkoutMutation`. All write rout
 ### `POST /api/v1/orders`
 **COD only** — create a COD order from the current cart. Body includes shipping address, `paymentMode: 'COD'`, coupon if applied. Returns the created order immediately in `CONFIRMED` state. **Do not call this for PREPAID orders** — use `POST /payments/prepare-checkout` instead.
 
+**While delivery is off** COD is refused with `409 DELIVERY_DISABLED`. A PREPAID checkout has no serviceability gate, no delivery charge and no provider, and the order ends at `CONFIRMED`. The mode is fixed at `prepare-checkout`, so flipping the switch while the customer is paying does not change that order. If a checkout page showed a zero delivery charge and delivery has since been turned back on, `409 PRICE_CHANGED` (without `details.items`) asks it to reload the quote.
+
 **`409 PRICE_CHANGED` (backend-core 0.5.0):** checkout re-prices every cart line against the live variant price. If a line's add-time `priceSnapshot` is stale, the cart is re-priced (outside the rejected transaction, so the update sticks) and the call fails with `error.details.items = [{ variantId, previousPricePaise, currentPricePaise }]`. The frontend reloads cart + delivery quote, shows the new total, and the next submit uses a new idempotency key.
 
+The same `409` answers every other way the reviewed total can move, with an **empty** `details.items`: the cart's coupon can no longer be used (expired, paused, used up, below its minimum), in which case it has been taken off the cart; or the delivery charge differs from the quote last shown for that pincode and payment mode, in which case the old quote is dropped so the same change is reported once only. Not detectable: a quote that already left the cache (30 minutes). Stock problems stay `422 INSUFFICIENT_STOCK`.
+
 ### `POST /api/v1/payments/prepare-checkout`
-**PREPAID only (new flow)** — prepare a checkout session without creating a DB order yet. Body: `{ addressId?, shippingAddress?, notes? }` (same address shape as `/orders`). Returns `{ checkoutSessionId, razorpayOrderId, amount, currency }`. Stores a Redis-backed checkout session with 30-minute TTL. **No order created** — this is stateless until payment is confirmed. Idempotent via `idempotency-key` header. Stock checks subtract other carts' live reservations (same as `POST /orders`). Fails with **`409 PRICE_CHANGED`** on stale cart prices (same shape as `POST /orders` above).
+**PREPAID only (new flow)** — prepare a checkout session without creating a DB order yet. Body: `{ addressId?, shippingAddress?, notes? }` (same address shape as `/orders`). Returns `{ checkoutSessionId, razorpayOrderId, amount, currency }`. Stores a Redis-backed checkout session with 30-minute TTL. **No order created** — this is stateless until payment is confirmed. Idempotent via `idempotency-key` header. Stock checks subtract other carts' live reservations (same as `POST /orders`). Fails with **`409 PRICE_CHANGED`** when the total moved (same rules and shape as `POST /orders` above). On success the cart's stock is held for the same 30 minutes the session stays payable.
 
 ### `POST /api/v1/payments/confirm-prepaid`
 **PREPAID only (new flow)** — confirm a payment and create the order atomically. Body: `{ checkoutSessionId, razorpayOrderId, razorpayPaymentId, razorpaySignature }`. Verifies Razorpay signature, validates session is not expired, and creates order in `CONFIRMED` state. Returns the created order. **Idempotent** — if an order already exists for this `razorpayOrderId`, it is returned whatever its status (never a second order for one payment). In the order transaction it finalizes the coupon, clears the cart and writes the `process-order-update` outbox row (inventory deduction, notifications, invoice).
@@ -295,8 +355,11 @@ All require **customer JWT**. Rate-limited by `checkoutMutation`. All write rout
 ### `GET /api/v1/orders/:id`
 Customer view of a specific order. Owner-only (cannot view another customer's order). **Filters out `PENDING_PAYMENT` and `PAYMENT_FAILED` orders** — these are not visible on customer orders page (they never progressed to a real order). Returns order with `paymentMode` field and `invoice.hasPdf` for download eligibility.
 
+### `GET /api/v1/orders/:id/credit-notes/:creditNoteNumber/pdf`
+Customer credit-note PDF, owner only (404 for anyone else's order). Numbers come from `creditNotes[]` on the order response. One credit note exists per refund against an invoice; see `REFUND_LIFECYCLE.md`.
+
 ### `GET /api/v1/orders/:id/invoice.pdf`
-Download invoice PDF for a specific order. Owner-only. Returns PDF binary with `Content-Type: application/pdf`. Only available when `invoice.hasPdf === true` on the order detail.
+Download invoice PDF for a specific order. Owner-only. Returns PDF binary with `Content-Type: application/pdf`. **Generates the invoice on demand** when the order is invoice-eligible (`CONFIRMED`/`PROCESSING`/`SHIPPED`/`OUT_FOR_DELIVERY`/`DELIVERED`) but the async `generate-invoice` job has not produced a PDF yet (or dead-lettered) — the primary path remains async pre-generation at order confirmation. `404` for pre-payment/failed/cancelled orders without an invoice. The GST invoicing/billing toggles never block generation (since backend-core 0.1.92) — they only switch the PDF between "TAX INVOICE" (GST rows) and plain "INVOICE".
 
 ### `POST /api/v1/orders/:id/cancel`
 Customer self-service cancel. **Allowed only from `CONFIRMED` or `PROCESSING`** (not `PENDING_PAYMENT` or `PAYMENT_FAILED`). Enforces `cancellationWindowHours` from store settings. Body: `{ reason? }`. Enqueues `cancel-shipment` when a shipment AWB exists. Restores inventory (with COD guard — see `restore-inventory-on-cancel.ts`) and releases coupon reservations.
@@ -305,13 +368,15 @@ Customer self-service cancel. **Allowed only from `CONFIRMED` or `PROCESSING`** 
 **PREPAID only (old flow)** — returns Razorpay order params `{ orderId, provider, providerOrderId, amount, currency }` for an existing `PENDING_PAYMENT` order. Customer auth + `idempotency-key`. Since backend-core 0.5.0 it **reuses the Razorpay order already issued** for this order while that payment is `CREATED` or `FAILED` and the amount still equals `order.total` (a `FAILED` row is reset to `CREATED`). A new Razorpay order is created only when there is none or the amount changed. Minting a new one each time orphaned the previous `order_id`, so a customer paying from a still-open modal or a second tab was charged but could not be matched.
 
 ### `POST /api/v1/payments/retry`
-**PREPAID only (old flow)** — retry payment for an order stuck in `PAYMENT_FAILED` state. This is for legacy orders created before the new `confirm-prepaid` flow. Restores checkout cart reservations server-side, then returns Razorpay order params via `initiate` (same reuse rule: the existing Razorpay order is returned while the amount is unchanged). Returns `400 VALIDATION_ERROR` for COD orders. **Do not use for new `confirm-prepaid` flow** — new flow creates no order on payment failure, so retry is not needed.
+**PREPAID only (old flow)** — retry payment for an order stuck in `PAYMENT_FAILED` state. This is for legacy orders created before the new `confirm-prepaid` flow. Restores checkout cart reservations server-side, and refuses before any payment when that is no longer possible: `422 INSUFFICIENT_STOCK` when an item has sold out, `409 COUPON_USAGE_EXCEEDED` when the order's coupon has reached its limit. Then returns Razorpay order params via `initiate` (same reuse rule: the existing Razorpay order is returned while the amount is unchanged). Returns `400 VALIDATION_ERROR` for COD orders. **Do not use for new `confirm-prepaid` flow** — new flow creates no order on payment failure, so retry is not needed.
 
 ### `GET /api/v1/shipping/track/:awb`
 Track a shipment by AWB number. Public, no auth required. Returns courier status, tracking URL, estimated delivery date, and timeline events. Shows data from the linked order's shipment record.
 
 ### `POST /api/v1/orders/:id/return-requests`
-Create a return request for a delivered order. Body: `{ items: [{ orderItemId, quantity, reason? }], reason }`. Returns request with status `REQUESTED`. Guards: 400 when the merchant has disabled returns (`StoreSettings.returnsEnabled`, Admin → Settings); 409 `CONFLICT` while an earlier request for the same order is still open (`REQUESTED`/`APPROVED`/`PICKED_UP`).
+Create a return request for a delivered order. Body: `{ items: [{ orderItemId, quantity, reason? }], reason }`. Returns request with status `REQUESTED`. Guards: 400 when the merchant has disabled returns (`StoreSettings.returnsEnabled`, Admin → Settings); 409 `CONFLICT` while an earlier request for the same order is still open (`REQUESTED`/`APPROVED`/`PICKED_UP`). 400 when an item is requested for more units than were bought minus the units already returned and refunded.
+
+`409 DELIVERY_DISABLED` for an order placed without delivery (`order.deliveryEnabled === false`).
 
 ---
 
@@ -335,7 +400,7 @@ Shipping provider (Delhivery/Shiprocket) webhook. Verifies auth token and proces
   2. `x-shiprocket-token: <SHIPROCKET_WEBHOOK_TOKEN>` — alternate
   3. `Authorization: Bearer <SHIPROCKET_WEBHOOK_TOKEN>` — backward compat
 
-**Security:** IP allowlist via `SHIPPING_WEBHOOK_ALLOWLIST_CIDR`. Timestamp skew check (configurable via `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` / `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS`). Idempotent — duplicate AWB+status events are discarded via `WebhookInboxEvent`.
+**Security:** IP allowlist via `SHIPPING_WEBHOOK_ALLOWLIST_CIDR`. A Delhivery event dated more than `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` in the future is refused; late events are accepted. Times without a zone are read as Indian time. Idempotent — duplicate AWB+status+time events are discarded via `WebhookInboxEvent`.
 
 **Notification context:**
 - `OrderShipped` email includes: order ID, AWB tracking number, tracking URL (linked), estimated delivery days, and a prominent "Track Your Order" button.
@@ -358,10 +423,16 @@ Meta WhatsApp incoming event webhook. Processes delivery receipts and inbound me
 Aggregated KPIs for the dashboard header: total revenue, order count, AOV, new customers — for a date range. Query: `from`, `to`.
 
 ### `GET /api/v1/admin/dashboard/sales-chart`
-Time-series revenue data for the sales chart. Query: `from`, `to`, `granularity` (day/week/month).
+Time-series revenue data for the sales chart. Query: `from`, `to`, `granularity` (`hour`/`day`/`week`). **Zero-filled** (backend-core 0.2.2): every bucket in the range is returned, days without orders as `0`, so charts space the x-axis by time. Ranges that would exceed 1000 buckets fall back to sparse points.
 
 ### `GET /api/v1/admin/dashboard/top-products`
 Top-selling products by revenue or quantity. Query: `from`, `to`, `limit`.
+
+### `GET /api/v1/admin/dashboard/action-queue`
+**`dashboard:read`.** What needs the merchant now — the dashboard leads with it. No query. Returns `ordersToFulfil` (CONFIRMED, delivery orders only), `ordersProcessing` (PROCESSING, delivery orders only), `ordersAwaitingPayment` (PENDING_PAYMENT), `refundsOwed` (orders whose refund has not reached the customer, COD included; equals `GET /admin/orders?refund=owed`), `returnsToReview` (REQUESTED), `reviewsToModerate` (unapproved), `lowStockVariants` / `outOfStockVariants` (available = on hand − live cart reservations; same rule as `GET /admin/inventory/low-stock`, so the two counts sum to that list's length), `generatedAt`. Every count is a single filter so it equals the list it links to. Read-only; touches Order, ReturnRequest, Review, Inventory, CartReservation.
+
+### `GET /api/v1/admin/dashboard/order-status-counts`
+**`orders:read`.** Query (required): `from`, `to` (ISO date-time). Order counts per status for the window **and** the equal-length window immediately before it, in one call: `{ from, to, previousFrom, previousTo, current: { total, byStatus }, previous: { total, byStatus } }`. `byStatus` always carries all nine `OrderStatus` keys (zero-filled). Powers the orders overview strip (replaced eight list calls). **400** when `from > to`.
 
 ---
 
@@ -437,18 +508,19 @@ Manual stock adjustment for a variant. Body: `{ quantity, note? }`. Creates an a
 
 | Route | What it does |
 |---|---|
-| `GET /api/v1/admin/orders` | Paginated, filterable order table. Query: `status`, `from`, `to`, `search`, `page`, `limit`. |
+| `GET /api/v1/admin/orders` | Paginated, filterable order table. Query: `status`, `from`, `to`, `search`, `paymentMode`, `deliveryEnabled`, `sort`, `refund=owed` (orders whose refund has not reached the customer: cancelled prepaid orders, approved returns, admin refunds, COD — same predicate as the dashboard `refundsOwed` count), `page`, `limit`. |
 | `GET /api/v1/admin/orders/board` | Kanban-style board with counts by status column. |
 | `GET /api/v1/admin/orders/export` | CSV export of orders matching current filters. Returns file download. Passes through `loadShedGuard`. Requires `orders:export` permission. |
 | `GET /api/v1/admin/orders/:id` | Full order detail: items, pricing, payment status, shipping info, timeline. |
-| `GET /api/v1/admin/orders/:id/invoice.pdf` | Admin download of invoice PDF for any order. |
+| `GET /api/v1/admin/orders/:id/credit-notes/:creditNoteNumber/pdf` | **`orders:read`** — credit-note PDF for any order. Numbers come from `creditNotes[]` on the order response. |
+| `GET /api/v1/admin/orders/:id/invoice.pdf` | Admin download of invoice PDF for any order. Generates on demand for invoice-eligible orders when the PDF is missing (same semantics as the customer endpoint). |
 
 ### Write routes — `orders:write` permission
 
 | Route | What it does |
 |---|---|
 | `PATCH /api/v1/admin/orders/:id/status` | Update order status. Body: `{ status, note? }`. Note is tagged with admin ID. Setting status to `REFUNDED` additionally requires `orders:refund` permission. |
-| `POST /api/v1/admin/orders/:id/ship` | Manually trigger shipment booking with the active courier provider. Uses the provider stored on the order's `selectedShippingProvider` field (chosen at checkout based on cheapest rate across all configured providers). Creates shipment, fetches AWB and estimated delivery days, updates order status to SHIPPED, and **immediately sends `OrderShipped` notification to customer** (email + SMS) with tracking URL and estimated delivery days. The `Shipment.provider` DB field records which provider (DELHIVERY or SHIPROCKET) fulfilled this specific order. Idempotent — if AWB already exists, skips external call and re-sends notification. |
+| `POST /api/v1/admin/orders/:id/ship` | Manually trigger shipment booking with the active courier provider. Uses the provider stored on the order's `selectedShippingProvider` field (chosen at checkout based on cheapest rate across all configured providers). Creates shipment, fetches AWB and estimated delivery days, updates order status to SHIPPED, and **immediately sends `OrderShipped` notification to customer** (email + SMS) with tracking URL and estimated delivery days. The `Shipment.provider` DB field records which provider (DELHIVERY or SHIPROCKET) fulfilled this specific order. Idempotent — if AWB already exists, skips external call and re-sends notification. **422** while the whole payment is being refunded or is owed back. |
 | `POST /api/v1/admin/orders/:id/schedule-pickup` | Schedule a courier pickup for a booked shipment. Idempotent. Pickup is warehouse-level: one courier visit collects every ready AWB, so a "pickup already arranged" response from the provider is treated as success. `pickupScheduledDate` is persisted whenever the provider confirms coverage — including the already-in-queue case where no slot time is returned (falls back to the request timestamp). Shiprocket nests the slot date under `response.pickup_scheduled_date` and reports success via top-level `pickup_status`; Delhivery returns the slot date directly. |
 | `POST /api/v1/admin/orders/:id/notifications/retrigger` | Resend notification for this order. Body: `{ template?, channels? }` — `template` is OPTIONAL: when omitted the backend derives it from the order's CURRENT status (SHIPPED → OrderShipped, DELIVERED → OrderDelivered, CANCELLED/REFUNDED → OrderCancelled, etc.), so the admin "Resend notification" button always reflects the live state. Requires `orders:notify` permission. Idempotent. |
 
@@ -470,6 +542,10 @@ Manual stock adjustment for a variant. Body: `{ quantity, note? }`. Creates an a
 | Route | What it does |
 |---|---|
 | `POST /api/v1/admin/orders/:id/cancel` | Admin-side order cancellation. Triggers refund if payment was captured. Body: `{ reason? }`. Reason is tagged with admin ID. |
+| `POST /api/v1/admin/orders/:id/refund/retry` | **`orders:refund`**, idempotency key required. Re-queues a refund that is still owed (`refundOwed` on the admin order detail, `channel: GATEWAY`). Refunds exactly the owed amount; the refunds worker's CAS gate makes a double refund impossible even if an automatic retry runs at the same moment. **409** when nothing is owed or the order is COD. A failure restarts the automatic retry schedule. Writes a `Refund retry requested` history row. Returns the admin order detail. |
+| `POST /api/v1/admin/orders/:id/refund/manual` | **`orders:refund`**, idempotency key required (400 without). Records a refund the merchant already paid outside the gateway on a **COD** order. Body: `amountPaise`, `method` (`CASH`/`UPI`/`BANK_TRANSFER`/`OTHER`), `reference`. Moves no money. **409** when the amount is more than is owed, the order was paid online, or the key was used with other details. Writes `ManualRefund`, `Payment`, a history row and a credit-note job; marks the order `REFUNDED` only when the whole payment has been returned. Returns the admin order detail. |
+
+**Orders placed without delivery** (`order.deliveryEnabled === false`): ship, manual AWB, schedule pickup, print label, courier check, shipping-message resend, and every manual status except `CANCELLED`/`REFUNDED` answer `409 DELIVERY_DISABLED`. This follows the order, not the current switch.
 
 ### Shipment list route — `shipments:read` permission
 
@@ -549,7 +625,7 @@ Customer management includes **read** access to profiles and order history, and 
 All require admin JWT + `settings:read` (GET) or `settings:write` (PATCH).
 
 ### `GET /PATCH /api/v1/admin/settings/store`
-Store profile: store name, contact email, support phone, address, logo URL, timezone, currency.
+Store profile: store name, contact email, support phone, address, logo URL, currency. There is no timezone setting: the business day is India Standard Time everywhere.
 
 ### `GET /PATCH /api/v1/admin/settings/shipping`
 Shipping configuration: default courier provider, free shipping threshold (paise), flat rate, COD surcharge.
@@ -576,9 +652,46 @@ Harmonized System dataset (`src/modules/products/hsn-dataset.ts`, openly license
 ODC-PDDL from github.com/datasets/harmonized-system) with an Indian-trade-terms alias
 layer (ghee/jaggery/namkeen/kaaram → HS prefixes). Returns up to 10 `{code, description}`
 suggestions; digits queries match codes by prefix. No external API — works offline for
-every client. Note: product HSN and store FSSAI are **optional** — invoices render "N/A"
-for missing HSN and omit the FSSAI line; courier bookings fall back to
+every client. v2 (2026-08-09): plural/singular-insensitive matching, single-token
+alias-key prefix matching (half-typed "cardam" already suggests), a much larger
+regional-terms alias map, and each suggestion now also carries `gstRatePercent` +
+`gstRateNote` from the vendored CBIC GST 2.0 rate rules (null when uncovered) so the
+editor fills HSN + GST rate in one click. Note: product HSN, store GSTIN and store
+FSSAI are all **optional** — invoices render "N/A" for missing HSN and omit the
+GSTIN/FSSAI segments when absent; courier bookings fall back to
 `DEFAULT_SHIPPING_HSN` (2106).
+
+> **EDGE REQUIREMENT for every multipart route below.** Admin upload endpoints must appear in
+> the Nginx upload-exemption location (`nginx/client.conf.template`), otherwise `auth_request`
+> body-buffering makes **Nginx 500 the request before it reaches the backend** — with no API log
+> line at all. Covered today: product/category images, gallery, `settings/store/logo`,
+> `products/import-csv`. Enforced by `src/common/plugins/multipart-nginx-coverage.test.ts`; see
+> `CLIENT_VPS_SETUP_GUIDE.md` §11.1 for how to actually apply an Nginx change on a live VPS.
+
+### `POST /DELETE /api/v1/admin/settings/store/logo` + `GET /api/v1/store/logo`
+**Invoice/brand logo upload (2026-08-09).** POST (`settings:write`, multipart `file`) stores
+the logo IN the `StoreSettings` row (`logoData`/`logoMimeType`, migration `20260811000000`):
+PNG/JPG only (magic-byte validated — declared mime is never trusted), 2MB cap
+(`STORE_LOGO_MAX_BYTES`). Original bytes kept as-is — original ratio and quality; the admin
+UI downscales oversized images client-side before upload (canvas, longest side ≤1600px,
+JPEG q0.85 fallback). DELETE clears both columns. `GET /api/v1/store/logo` (public,
+catalogRead rate profile, `Cache-Control: max-age=300`, `?v=` cache-buster) serves the
+stored bytes for the admin preview — registered unconditionally, independent of the media
+storage provider (works on R2 clients). Invoice/credit-note rendering prefers the stored
+bytes (`SellerProfile.logoBytes`, read straight from the row — no HTTP fetch) over the
+legacy `logoUrl` mode, which remains API-supported as fallback. `GET/PATCH
+/admin/settings/store` responses now carry `hasUploadedLogo`.
+
+### `GET /api/v1/admin/products/gst-rate-suggestion`
+**Suggested GST rate for an HSN code (2026-08-09).** `products:read`. Query `hsn` =
+2-15 digit code. Longest-prefix lookup over the vendored CBIC GST 2.0 rate rules
+(`src/modules/products/gst-rate-dataset.ts` — hand-curated from Notification
+9/2025-CT(Rate) effective 22 Sept 2025; slabs 0/5/18/40 + 3% precious metals). Returns
+`{suggestion: {ratePercent, note, matchedPrefix} | null}` — null when no rule covers the
+code (never guesses). **Suggestion-only**: many rates hinge on qualifiers the code alone
+cannot capture (pre-packaged & labelled vs loose, apparel/footwear price bands), which
+`note` carries; the admin confirms and the product's stored rate is what invoices use.
+No external API — the dataset is updated via core releases like the HSN dataset.
 
 ### `GET /PATCH /api/v1/admin/settings/local-delivery`
 **Merchant-fulfilled local delivery (2026-07-10).** `settings:read` / `settings:write`. Controls
@@ -617,7 +730,7 @@ All require admin JWT. All pass through `loadShedGuard`. Rate-limited by `adminR
 
 | Route | Permission | What it does |
 |---|---|---|
-| `GET /admin/analytics/revenue` | `analytics:read` | Revenue totals, order counts, refund totals. Query: `from`, `to`, `granularity`. |
+| `GET /admin/analytics/revenue` | `analytics:read` | Revenue totals, order counts, refund totals. Query: `from`, `to`, `granularity`. Buckets are store time (IST); without `from` the range is the last 30 business days, today included. |
 | `GET /admin/analytics/revenue/export` | `analytics:export` | Revenue data as CSV file download. |
 | `GET /admin/analytics/funnel` | `analytics:read` | Checkout funnel drop-off rates (add-to-cart → checkout → payment). |
 | `GET /admin/analytics/category-breakdown` | `analytics:read` | Revenue split by category. |
@@ -693,6 +806,8 @@ There are two ops permission levels: `ops:read` < `ops:write`.
 |---|---|---|
 | `GET /api/v1/ops/queues` | `ops:read` | BullMQ Bull Board UI (embedded in the API server). Shows all queues, job counts, failure details. |
 | `GET /api/v1/ops/queues/dlq/summary` | `ops:read` | Summary card: `{ total: number, bySourceQueue: Record<string, number> }` — breakdown keys are source queue names (not `byQueue`). |
+| `GET /api/v1/ops/queues/dlq/entries?page&limit` | `ops:read` | Jobs that gave up, newest first: `id`, `sourceQueue`, `jobName`, `jobId`, `errorMessage`, `failedAt`, `status` (`REPLAYABLE`, `IN_PROGRESS`, `DONE`, `GONE`, `NOT_ALLOWED`) and a `note` saying why it cannot be replayed. The job data (customer details) is never returned. |
+| `POST /api/v1/ops/queues/dlq/entries/:id/replay` | `ops:write` | Retries the **original** failed job in place, so its job id and every provider idempotency key built from it stay the same. `409` with the reason when the job already completed, is running, is older than 7 days, runs on a schedule, carries an expired one-time code, or is an order refund (use **Retry refund** on the order: it works out what is still owed). Two replays at the same moment run the job once. The audit row is written first; if it cannot be written nothing is replayed. |
 
 ---
 
@@ -704,7 +819,7 @@ Body: `{ email }`. Looks up the ops user by email. If found and active, generate
 
 #### `POST /api/v1/ops/auth/login/verify-otp`
 **Public — no auth required.** Rate-limited (`authSensitive`).  
-Body: `{ email, otp }`. Verifies the 6-digit OTP against the pending challenge. On success: sets the `ops_session` HTTP-only cookie (path `/api/v1/ops`, `httpOnly`, `sameSite=strict`) and returns `{ opsUserId, name, email, permissions[], expiresAt }`. The cookie has no `Max-Age` (session cookie) — the server-side Redis TTL enforces the absolute expiry. On failure: increments attempt counter; 5 consecutive failures expire the challenge.
+Body: `{ email, otp }`. Verifies the 6-digit OTP against the pending challenge. On success: sets the `ops_session` HTTP-only cookie (path `/api/v1/ops`, `httpOnly`, `sameSite=strict`) and returns `{ opsUserId, name, email, permissions[], expiresAt }`. The cookie has no `Max-Age` (session cookie) — the server-side Redis TTL enforces the absolute expiry. On failure: increments attempt counter; 5 consecutive failures expire the challenge. A code signs in once. If the sign-in fails on our side (5xx, for example `503` while the audit log is busy), nobody is signed in and the same code works again until it expires.
 
 #### `POST /api/v1/ops/auth/logout`
 **`ops:read`** — Clears the `ops_session` cookie. Returns `{ loggedOut: true }`.
@@ -714,7 +829,18 @@ Body: `{ email, otp }`. Verifies the 6-digit OTP against the pending challenge. 
 ### Ops session
 
 ### `GET /api/v1/ops/session`
-**`ops:read`** — Returns the current ops user's profile: id, email, name, permissions, mfaEnabled, ipAllowlist, lastLoginAt.
+**`ops:read`** — Returns the current ops user's profile: id, email, name, permissions, ipAllowlist, lastLoginAt, plus `clientIp` (the address the server sees), `ipAllowlistStatus` (`unrestricted` / `allowed` / `not_allowed`) and `ipAllowlistEnforced`.
+
+### `GET /api/v1/ops/overview`
+**`ops:read`** — One read for the ops console landing screen (replaces separate load-shed, DLQ summary, pending-OTP and audit calls). Read-only and **not audited**: it returns key names and counts only, never config values. No params or query. Returns:
+- `generatedAt`
+- `loadShed` — same shape as `GET /ops/load-shed` (`mode`, `phase`, `pendingUntil`, `activatedAt`, `reason`)
+- `config` — `runtimeProfile`, `missingRequiredKeys` (strict/production-like profile only; `[]` in development), `restartPendingKeys` (saved DB-overlay keys whose decrypted value differs from this API process's `process.env`, i.e. waiting for an API/worker restart)
+- `queues` — `items[]` (`name`, `waiting`, `active`, `delayed`, `failed` per BullMQ queue, DLQ excluded), `deadLetterTotal`, `deadLetterBySource[]` (`queue`, `count`). `deadLetterTotal` is the exact count, or `null` when the queue could not be read. A queue that can't be read reports zeros instead of failing the call.
+- `people` — `operatorsActive`, `operatorsTotal`, `merchantAdminsActive` (role ADMIN, not banned), `merchantAdminsTotal`, `pendingOpsInvites`, `pendingAdminInvites` (status CREATED/EMAIL_SENT and not expired)
+- `audit` — `failedLast24h` (FAILED entries in the last 24 h), `recent[]` (latest 6: `id`, `actionType`, `actionStatus`, `createdAt`, `actor`)
+- `pendingOtpChallenges` — the caller's own unexpired PENDING OTP challenges
+Cannot: change anything, reveal secrets, or see other operators' pending OTPs.
 
 ---
 
@@ -727,7 +853,7 @@ The ops config system has two layers:
 Config is grouped into **domains**: `core`, `payments`, `shipping`, `notifications`, `opsSecurity`.
 
 #### `GET /api/v1/ops/config/overview`
-**`ops:read`** — Returns all known config keys grouped by domain with metadata: whether the key is present, whether it's a placeholder, whether it's mutable via ops, and the runtime source (`env-bootstrap` or `db-overlay`). Also returns a `strictProfileHealth` object indicating missing required keys in production mode.
+**`ops:read`** — Returns all known config keys grouped by domain with metadata: whether the key is present, whether it's a placeholder, whether it's mutable via ops, the runtime source (`env-bootstrap` or `db-overlay`), and `restartPending` (a saved DB-overlay value differs from what the running API process uses — restart to apply). Also returns a `strictProfileHealth` object indicating missing required keys in production mode.
 
 #### `POST /api/v1/ops/config/validate`
 **`ops:read`** — Dry-run validation of proposed config values. Body: `{ domain?, values: { KEY: value } }`. Returns errors/warnings per key and whether applying them would require a restart. Does **not** save anything.
@@ -773,7 +899,7 @@ All values are encrypted with `AES-256-GCM` before storage using `OPS_DB_ENCRYPT
 ### Ops OTP challenge flow
 
 Required before any critical ops mutation. The flow is:
-1. Call `otp/request` with `{ action }` → get `challengeId`
+1. Call `otp/request` with `{ action, targetId? }` → get `challengeId`
 2. Check email for OTP code
 3. Call `otp/verify` with the code (optional standalone — critical endpoints also verify inline on commit)
 4. Pass `challengeId` + `otpCode` in the mutation body
@@ -781,7 +907,7 @@ Required before any critical ops mutation. The flow is:
 #### `POST /api/v1/ops/otp/request`
 **`ops:write`** — Sends an OTP to the ops user's registered email.
 
-**Body:** `{ action }` — must be one of: `config-save`, `load-shed-change`, `user-deactivate`, `admin-user-deactivate`, `system-restart`, `invite-revoke`. Any other value → `400 VALIDATION_ERROR`.
+**Body:** `{ action, targetId? }`. `action` must be one of: `config-save`, `load-shed-change`, `user-deactivate`, `admin-user-deactivate`, `admin-permissions-update`, `system-restart`, `invite-revoke`, `delivery-mode`. Any other value → `400 VALIDATION_ERROR`. Send `targetId` (the user or invite ID) for actions that change one record; the code then works for that record only (`403`, `ops_otp_target_mismatch`). Each code authorises one request; an identical retry of that request is accepted where the work cannot be rolled back (`OPS_CONTROL_PLANE_GUIDE.md` 2.2).
 
 Returns `{ challengeId, expiresAt }`. Challenge TTL: 10 minutes; max 3 verify attempts.
 
@@ -799,7 +925,7 @@ Returns `{ challengeId, expiresAt }`. Challenge TTL: 10 minutes; max 3 verify at
 **`ops:read`** — Paginated list of all ops user invites. Query: `status` (CREATED/EMAIL_SENT/CONSUMED/EXPIRED_CLEANED), `page`, `limit`. Returns invite metadata (id, email, name, status, permissions, ipAllowlist, expiresAt, createdAt, createdByOpsUserId). **Does not return invite tokens.**
 
 #### `POST /api/v1/ops/invites`
-**`ops:write`** — Create an invite for a new ops user. Body: `{ email, name, setupBaseUrl, ipAllowlist[]?, permissions[]? }`. `permissions[]` is optional/backward-compatible; backend enforces mandatory ops permissions and persists both `OPS_READ` + `OPS_WRITE`. `ipAllowlist` is optional (defaults to `[]`); stored for audit trail but not enforced. Returns `{ inviteId, expiresAt, setupUrl }`. Backend composes setup URL as `${setupBaseUrl}/ops/setup?token=...`. Invite expires in 10 minutes.
+**`ops:write`** — Create an invite for a new ops user. Body: `{ email, name, setupBaseUrl, ipAllowlist[]?, permissions[]? }`. `permissions[]` is optional/backward-compatible; backend enforces mandatory ops permissions and persists both `OPS_READ` + `OPS_WRITE`. `ipAllowlist` is optional (defaults to `[]`, no restriction): IP addresses or CIDR ranges, enforced only when `OPS_IP_ALLOWLIST_ENFORCED=true` (`OPS_CONTROL_PLANE_GUIDE.md` 2.5.1). Returns `{ inviteId, expiresAt, setupUrl }`. Backend composes setup URL as `${setupBaseUrl}/ops/setup?token=...`. Invite expires in 10 minutes.
 
 #### `POST /api/v1/ops/invites/:inviteId/revoke`
 **`ops:write`** — Revoke a pending (CREATED/EMAIL_SENT) invite before it is consumed. **OTP required:** Body must include `{ challengeId, otpCode }` from verified `invite-revoke` OTP challenge. Uses concurrency-safe `updateMany` guard — if the invite was concurrently consumed, returns `409 CONFLICT`. Audit logged with `INVITE_REVOKED` action type. Returns `{ inviteId, revoked: true }`.
@@ -820,7 +946,7 @@ Body: `{ token, otp }`. Creates the ops user account and returns `{ opsUserId, e
 ### Ops user management
 
 #### `GET /api/v1/ops/users`
-**`ops:read`** — Paginated list of all ops users. Query: `isActive` (true/false), `page`, `limit`. Returns id, email, name, permissions, mfaEnabled, isActive, ipAllowlist, lastLoginAt, createdAt per user. Does **not** return credential fields (`apiKeyHash`, `apiKeyId`, `mfaSecretEncrypted`) — columns are nullable and no longer populated; select exclusion remains as defense-in-depth.
+**`ops:read`** — Paginated list of all ops users. Query: `isActive` (true/false), `page`, `limit`. Returns id, email, name, permissions, isActive, ipAllowlist, lastLoginAt, createdAt per user. Does **not** return credential fields (`apiKeyHash`, `apiKeyId`, `mfaSecretEncrypted`) — columns are nullable and no longer populated; select exclusion remains as defense-in-depth.
 
 #### `GET /api/v1/ops/users/:opsUserId`
 **`ops:read`** — Full profile of a single ops user by ID. Same fields as the list response plus `phone`. Returns `404` if user does not exist.
@@ -841,6 +967,9 @@ Sets `isActive = false` on the `OpsUser` record and appends a `USER_DEACTIVATED`
 #### `POST /api/v1/ops/admin-users/:adminUserId/deactivate`
 **`ops:write`** — Deactivate a merchant admin. Body: `{ reason, challengeId, otpCode }` — reason min 10 chars, OTP action `admin-user-deactivate`. Sets `isBanned`, `bannedAt`, `bannedReason` (prefixed `[ops:deactivate]`), revokes all active refresh tokens. Already-deactivated returns `409 CONFLICT`. Re-onboard via merchant admin invite (reactivates same `userId`). Audit log `USER_DEACTIVATED` with `summary.targetType: 'merchant_admin'`. Merchant admins cannot be banned via `/admin/users/:id/ban`; this is the ops-only path.
 
+#### `POST /api/v1/ops/admin-users/:adminUserId/permissions`
+**`ops:write`** — Replace a merchant admin's permission set. Body: `{ permissions[], reason, challengeId, otpCode }`, OTP action `admin-permissions-update`, reason 10 to 500 characters. Only merchant admin permissions are accepted (`ops:*` and `developer:*` → `400`). Takes effect at the admin's next token refresh (within 15 minutes) or sign-in. Audited as `ADMIN_PERMISSIONS_UPDATED` in the same transaction. Returns `{ adminUserId, permissions }`.
+
 ---
 
 ### Load shedding (traffic control)
@@ -852,6 +981,18 @@ Load shedding has four modes: `normal` → `reduced` → `emergency` → `mainte
 
 #### `POST /api/v1/ops/load-shed`
 **`ops:write`** — Apply a mode change immediately after OTP confirmation. Body: `{ mode, reason, challengeId, otpCode }` (reason min 10 chars). Returns `{ mode, updated, phase, pendingUntil }`. Setting `mode: 'maintenance'` writes a durable Postgres-backed `MaintenanceState` row (Redis cache + fallback), starts a 2-minute `pending` phase, and enqueues a `maintenance-activation` job that pauses outbox + producer queues, drains BullMQ active counts, drains `PENDING_PAYMENT` orders, flips the durable row to `active`, then resumes every queue (background work like notifications/refunds keeps flowing while Nginx serves the static maintenance page at the edge). **Resume failure on this maintenance path is logged as `warn` only (not as a technical alert) — historically this is the silent failure mode that caused notification outages until the worker boot self-heal was added (see §19 step 7 and `OPS_CONTROL_PLANE_GUIDE.md` §9.2).** Setting any other mode while currently `maintenance` clears `phase`/`pendingUntil`/`activatedAt` on the durable row; no extra job is needed because queues were already resumed at the end of the activation handler, and any in-flight activation job that fires after the exit re-checks the durable state and becomes a no-op. The durable row survives Redis flushes, container restarts, and database failovers — maintenance exits only via this endpoint.
+
+---
+
+### Delivery mode
+
+The delivery on/off switch. One durable Postgres row (`DeliveryModeState`), no restart needed. No row, or a row that cannot be read, means **enabled**. It decides only what **new checkouts** do; each order keeps the mode it was placed under in `Order.deliveryEnabled`. Design: `docs/DELIVERY_DISENGAGE_MODE.md`.
+
+#### `GET /api/v1/ops/delivery-mode`
+**`ops:read`** — Returns `{ deliveryEnabled, reason, setAt, setByOpsUserId, openDeliveryOrders }`. The three middle fields are `null` until the switch is first used. `openDeliveryOrders` counts orders placed with delivery that are still `CONFIRMED`, `PROCESSING`, `SHIPPED` or `OUT_FOR_DELIVERY`; these still have to be shipped after a flip to off.
+
+#### `POST /api/v1/ops/delivery-mode`
+**`ops:write`** — Body `{ deliveryEnabled, reason, challengeId, otpCode }` (reason 10-500 chars). **OTP required:** action `delivery-mode`. Returns `{ deliveryEnabled, updated, setAt }`; `updated` is `false` when the switch already had that value (the write is still recorded and audited as `DELIVERY_MODE_CHANGE`).
 
 ---
 
@@ -872,9 +1013,12 @@ Used by the storefront banner (`MaintenanceBanner`) and by Nginx as the `auth_re
 ### Ops audit log
 
 #### `GET /api/v1/ops/audit/logs`
-**`ops:read`** — Paginated tamper-evident audit chain. Every ops action (config save, OTP request, invite create/revoke, user deactivate, load-shed change) creates a chained audit entry with a hash linking to the previous entry. Query: `actionStatus`, `actionType` (filter by action type), `opsUserId` (filter by actor), `page`, `limit`. Returns `{ id, requestId, actionType, actionStatus, requestPath, method, summary, createdAt }` per entry.
+**`ops:read`** — Paginated tamper-evident audit chain. Every ops action (config save, OTP request, invite create/revoke, user deactivate, load-shed change) creates a chained audit entry with a hash linking to the previous entry. Query: `actionStatus`, `actionType` (filter by action type — must be one of the `OpsActionType` enum values below; anything else is a 400 validation error, previously a 500), `opsUserId` (filter by actor), `page`, `limit`. Returns `{ id, requestId, actionType, actionStatus, requestPath, method, summary, createdAt, actor }` per entry, where `actor` is `{ id, name, email }` of the operator who performed the action (or `null`).
 
-Audit action types recorded: `INVITE_CREATED`, `INVITE_CONSUMED`, `INVITE_EXPIRED_CLEANED`, `INVITE_REVOKED`, `OTP_CHALLENGE_REQUESTED`, `OTP_CHALLENGE_VERIFIED`, `OTP_CHALLENGE_FAILED`, `USER_DEACTIVATED`, `OPS_USER_LOGGED_IN`, `OPS_USER_LOGGED_OUT`, `ENV_READ`, `ENV_UPDATE`, `LOAD_SHED_CHANGE`, `CONTAINER_RESTART`.
+Audit action types recorded: `INVITE_CREATED`, `INVITE_CONSUMED`, `INVITE_EXPIRED_CLEANED`, `INVITE_REVOKED`, `OTP_CHALLENGE_REQUESTED`, `OTP_CHALLENGE_VERIFIED`, `OTP_CHALLENGE_FAILED`, `USER_DEACTIVATED`, `OPS_USER_LOGGED_IN`, `OPS_USER_LOGGED_OUT`, `ENV_READ`, `ENV_UPDATE`, `LOAD_SHED_CHANGE`, `CONTAINER_RESTART`, `QUEUE_MUTATION`, `ADMIN_PERMISSIONS_UPDATED`, `IP_ALLOWLIST_VIOLATION`.
+
+#### `GET /api/v1/ops/audit/verify`
+**`ops:read`** — Recomputes the audit hash chain and reports problems. Read-only. Query: `limit` (1 to 10000 newest entries). Returns `{ valid, complete, checkedAt, checkedEntries, totalEntries, legacyEntries, unverifiableEntries, latestHash, issueCount, issues[] }`. What it can and cannot detect: `OPS_CONTROL_PLANE_GUIDE.md` 2.5.
 
 ---
 
@@ -888,7 +1032,7 @@ Body: `{ delayMinutes, challengeId, otpCode }` — `delayMinutes: 0` = restart i
 Response: `{ jobId, scheduledFor }` — `scheduledFor` is the ISO-8601 wall-clock time the restart will fire.
 
 Key behaviour:
-- **Load-shed auto-toggle:** When `scheduleRestart` is called it immediately sets the Redis load-shed mode to `emergency` (key `ops:load_shed:mode`). This sheds all non-essential traffic while the restart is pending, protecting the database during the drain window. Just before the worker publishes the restart signal it resets the key to `normal` (best-effort) so both containers come back up in normal serving mode.
+- **Checkout pause:** nothing is shed while the restart is only scheduled. When the job fires, the worker sets the durable mode to `emergency` and puts the previous mode back before the restart signal. An operator's own `emergency`/`maintenance` is left alone, and the pause expires by itself if the worker dies.
 - Job is persisted in Redis and **survives ops user logout**. A scheduled restart fires regardless of session state at execution time.
 - When the job fires the worker executes a strict 6-step **graceful drain protocol** in `cart-cleanup.worker.ts → scheduledProcessRestart`:
   1. **Pause `outboxDispatch` queue first** (`Queue.pause()`). The outbox dispatcher is the primary producer of downstream notification / shipping / payment / reconciliation jobs — pausing it first halts the influx of new work into every other queue. Recurring `outbox-dispatch:publish-pending` jobs (scheduled every 10 s in `bullmq.plugin.ts`) stop being claimed.
@@ -896,7 +1040,7 @@ Key behaviour:
   3. **Pause all other producer queues** (`notification`, `shipping`, `payments`, `reconciliation`, `cartCleanup`, plus inbox/outbox audit queues). `deadLetter` is intentionally **excluded** so retry-replay flows remain available. Per-queue `pause()` failures are non-terminal — they emit a `ProcessRestartQueuePauseFailed` alert and the protocol continues so a single broken queue handle does not block restart.
   4. **Active-count drain** — poll `Queue.getActiveCount()` on every paused queue once per second. Continue until either (a) the sum reaches `0` (all in-flight jobs completed), or (b) `RESTART_QUEUE_DRAIN_TIMEOUT_MS` elapses (default `60000` ms = 60 s). Timeout → `ProcessRestartQueueDrainTimeout` alert is sent with the per-queue active counts at timeout, and the protocol still proceeds (we never block restart on a stuck worker; in-flight work that exceeds the timeout will retry from BullMQ's `attempts` state when containers come back).
   5. **Payment-safe drain** — existing behavior, runs **after** queue drain. Polls `prisma.order.count({ status: 'PENDING_PAYMENT' })` every 5 s until count = 0 or `RESTART_PAYMENT_DRAIN_TIMEOUT_MS` elapses (default `300000` ms = 5 min). Timeout → `ProcessRestartPaymentDrainTimeout` alert; restart proceeds.
-  6. **Resume all queues** before publishing the restart signal. This ensures that when the new containers come back up, the BullMQ queue state in Redis is **not paused** — fresh workers immediately resume normal processing. A `resume()` failure here IS terminal: it emits `ProcessRestartQueueResumeFailed` and aborts the restart (a stuck pause would otherwise silently halt the whole pipeline after rollout). Then send `ProcessRestartAlert` email (best-effort), reset load-shed to `normal`, close all queue registry handles, publish to the `system:restart` Redis pub/sub channel (publish failure → `ProcessRestartPublishFailed` alert), and finally `process.exit(0)`.
+  6. **Resume all queues** before publishing the restart signal. This ensures that when the new containers come back up, the BullMQ queue state in Redis is **not paused** — fresh workers immediately resume normal processing. A `resume()` failure here IS terminal: it emits `ProcessRestartQueueResumeFailed` and aborts the restart (a stuck pause would otherwise silently halt the whole pipeline after rollout). Then send `ProcessRestartAlert` email (best-effort), lift the checkout pause, close all queue registry handles, publish to the `system:restart` Redis pub/sub channel (publish failure → `ProcessRestartPublishFailed` alert), and finally `process.exit(0)`.
   7. **Belt-and-suspenders safety net (added May 26, 2026):** if step 6 succeeds at the application layer but the Redis write is clipped by `process.exit(0)` racing the BullMQ Lua flush (or the resume-failure alert itself enqueues to the now-paused notifications queue and joins the orphans), the new worker process self-heals on boot. Before any `Worker` starts polling, `bootstrapWorkers()` in `queues/workers/index.ts` checks `isPaused()` on every drainable queue (`order-processing`, `notifications`, `shipping`, `inventory-alerts`, `refunds`, `analytics`, `cart-cleanup`, `outbox-dispatch`, `reconciliation`), and resumes any that are paused. Auto-resume failure triggers a terminal `WorkerBootQueueResumeFailed` technical alert. The manual recovery tool `node scripts/resume-paused-queues.js` (shipped inside the workers image) provides an explicit operator entry point for the same recovery during incidents. `dead-letter` is excluded from auto-resume — the drain protocol never pauses it, so any pause there is a deliberate operator action via Bull Board.
 - The **API process** receives the pub/sub message, calls `fastify.close()` + closes subscriber connection, then exits. The **worker process** calls `shutdown()` (closes all BullMQ workers + subscriber connection) and exits. Docker `restart: unless-stopped` brings both containers back up with fresh config.
 - **Feature flag:** `RESTART_PAUSE_AND_DRAIN_QUEUES_ENABLED` (default `true`). Set to `false` to fall back to the legacy payment-only drain (steps 5 + 6 only) — useful for emergency rollback if a queue-handle bug ever blocks scheduled restarts.
@@ -965,7 +1109,7 @@ Runtime config is overlaid fresh on each worker boot. Per-template channel routi
 | Storefront | `GET /api/v1/reviews/recent` | Public homepage testimonials — latest approved reviews with written body on active products (`limit` default 3) |
 | Customer | `GET /api/v1/reviews/product/:slug` | Public, no auth |
 | Customer | `GET /api/v1/reviews/me` | Own reviews only |
-| Customer | `POST /api/v1/reviews` | Submit review — starts in `PENDING` state |
+| Customer | `POST /api/v1/reviews` | Submit review — starts in `PENDING` state. Needs a `DELIVERED` order, or a `CONFIRMED` one placed without delivery |
 | Admin | `GET /api/v1/admin/reviews` | Moderation queue |
 | Admin | `PATCH /api/v1/admin/reviews/:id/moderate` | Approve or reject |
 
@@ -1066,12 +1210,13 @@ Reviews are only visible on the storefront after admin approval.
 3. All requests → Cookie automatically included → opsAuthGuard validates
 ```
 
-**Critical Operations Requiring OTP (5 Endpoints):**
+**Critical Operations Requiring OTP:**
 
 | Endpoint | Permission | OTP Required | Purpose |
 |----------|------------|--------------|---------|
 | `POST /ops/config/save` | ops:write | ✅ Yes | Save runtime config |
 | `POST /ops/load-shed` | ops:write | ✅ Yes | Change load-shed mode (incl. `maintenance`) |
+| `POST /ops/delivery-mode` | ops:write | ✅ Yes | Turn delivery on/off for new checkouts |
 | `POST /ops/system/restart` | ops:write | ✅ Yes | Schedule restart |
 | `POST /ops/users/:id/deactivate` | ops:write | ✅ Yes | Deactivate ops user |
 | `POST /ops/invites/:id/revoke` | ops:write | ✅ Yes | Revoke pending invite |
@@ -1171,22 +1316,3 @@ All POST/PATCH/DELETE routes support `Idempotency-Key` header:
 No route signatures changed during the Phase 7 VPS deploy incident. The outage pattern was purely runtime/deployment configuration (env strictness, compose strategy, host DB routing). For remediation flow, see:
 
 - `docs/PHASE7_VPS_DEPLOY_INCIDENT_PLAYBOOK.md`
-
-## Core 0.3.0 – 0.4.0 additions (2026-10-21)
-
-> This client copy has diverged from the template, so the new routes are listed here instead of merged into the tables above. The template's copy is the canonical, fully merged reference.
-
-| Method | Route | Permission | What it does |
-|---|---|---|---|
-| GET | `/api/v1/admin/dashboard/action-queue` | `dashboard:read` | What needs the merchant now. Returns `ordersToFulfil` (CONFIRMED), `ordersProcessing`, `ordersAwaitingPayment`, `refundsOwed` (0.4.0), `returnsToReview`, `reviewsToModerate`, `lowStockVariants`, `outOfStockVariants`. Each count equals the list it links to. |
-| GET | `/api/v1/admin/dashboard/order-status-counts?from&to` | `orders:read` | Per-status counts for a window and the equal-length window before it. All 9 statuses are always present. |
-| GET | `/api/v1/admin/dashboard/sales-chart` | `dashboard:read` | Now zero-filled: every bucket in the range is returned (capped at 1000 buckets). |
-| PATCH | `/api/v1/admin/orders/:id/status` | `orders:write` (+`orders:refund` for REFUNDED) | **Fixed in 0.3.0:** it used to hang on every request (sync preHandler). Used by the admin *Order progress* tracker. |
-| GET | `/api/v1/admin/orders?refund=owed` | `orders:read` | Cancelled, provider-paid orders whose refund never completed (0.4.0). |
-| POST | `/api/v1/admin/orders/:id/refund/retry` | `orders:refund` + idempotency key | Retry a refund that is still owed. Returns 409 when nothing is owed (0.4.0). |
-| GET | `/api/v1/admin/orders/:id` | `orders:read` | Gains `refundOwed: { amountPaise, autoRetrying, lastError, lastFailedAt } \| null` (0.4.0). |
-| GET | `/api/v1/ops/overview` | `ops:read` | One-call ops overview: load-shed, config readiness, queues, people/invites, failed audits (24h), recent audit, pending OTPs (0.3.0). |
-| GET | `/api/v1/ops/audit/logs` | `ops:read` | Adds `actor { id, name, email }`. An unknown `actionType` is now a 400 (0.3.0). |
-| GET | `/api/v1/ops/config/overview` | `ops:read` | Adds `restartPending` per item (0.3.0). |
-
-Refund flow and webhooks (`refund.processed` + **`refund.failed`**): `docs/REFUND_LIFECYCLE.md`.
