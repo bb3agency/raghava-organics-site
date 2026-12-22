@@ -12,6 +12,7 @@ import {
   OrderConfirmedEmail,
   AdminNewOrderEmail,
   AdminLocalOrderEmail,
+  AdminShipmentReviewEmail,
   OrderDeliveredEmail,
   OrderShippedEmail,
   OutForDeliveryEmail,
@@ -33,6 +34,7 @@ export const supportedEmailTemplates = [
   'OrderCancelled',
   'AdminNewOrder',
   'AdminLocalOrder',
+  'AdminShipmentReview',
   'ReturnRequestUpdate',
   'LowStockAlert',
   'OtpVerification',
@@ -74,7 +76,7 @@ export async function renderNotificationEmail(template: string, data: Record<str
     case 'OrderConfirmed':
       return {
         subject: `Order confirmed — ${orderRef}`,
-        html: await render(OrderConfirmedEmail(orderRef))
+        html: await render(OrderConfirmedEmail(orderRef, { hasDelivery: data.deliveryEnabled !== false }))
       };
     case 'PaymentFailed':
       return {
@@ -111,6 +113,16 @@ export async function renderNotificationEmail(template: string, data: Record<str
         html: await render(
           AdminLocalOrderEmail({ orderRef, customerName, amount, paymentMode, deliveryAddress, customerPhone })
         )
+      };
+    }
+    case 'AdminShipmentReview': {
+      // Plain text: React escapes it on render.
+      const headline = typeof data.headline === 'string' && data.headline ? data.headline : 'The courier reports a problem';
+      const detail = typeof data.detail === 'string' ? data.detail : '';
+      const awb = typeof data.awb === 'string' && data.awb ? data.awb : 'n/a';
+      return {
+        subject: `${orderRef}: ${headline}`,
+        html: await render(AdminShipmentReviewEmail({ orderRef, awb, headline, detail }))
       };
     }
     case 'OutForDelivery':

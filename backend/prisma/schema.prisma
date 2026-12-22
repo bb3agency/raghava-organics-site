@@ -71,6 +71,34 @@ enum ShipmentStatus {
   CANCELLED
 }
 
+enum StockMovementType {
+  /// Stock left the shelf for a confirmed order.
+  SALE
+  /// Order cancelled after the sale deduction committed.
+  CANCELLATION
+  /// Goods physically came back from an approved return.
+  RETURN
+  /// Admin changed the line quantity on an existing order.
+  ORDER_ITEM_EDIT
+  /// Admin set an absolute quantity for one variant.
+  MANUAL_ADJUST
+  /// One variant inside a bulk update (shares a batchId).
+  BULK_ADJUST
+  /// One variant inside a CSV import (shares a batchId).
+  IMPORT
+  /// Opening stock recorded when the variant was created.
+  INITIAL
+  /// Drift correction after a physical count.
+  RECONCILIATION
+}
+
+enum StockActorType {
+  ADMIN
+  CUSTOMER
+  OPS
+  SYSTEM
+}
+
 enum NotificationChannel {
   EMAIL
   SMS
@@ -105,6 +133,13 @@ enum IdempotencyStatus {
   PROCESSING
   COMPLETED
   FAILED
+}
+
+enum ManualRefundMethod {
+  CASH
+  UPI
+  BANK_TRANSFER
+  OTHER
 }
 
 enum OutboxStatus {
@@ -143,6 +178,12 @@ enum OpsActionType {
   USER_DEACTIVATED
   OPS_USER_LOGGED_IN
   OPS_USER_LOGGED_OUT
+  /// Unused; kept because Postgres cannot drop an enum value.
+  USER_KEY_ROTATED
+  QUEUE_MUTATION
+  DELIVERY_MODE_CHANGE
+  ADMIN_PERMISSIONS_UPDATED
+  IP_ALLOWLIST_VIOLATION
 }
 
 enum OpsActionStatus {
@@ -330,6 +371,12 @@ model OpsOtpChallenge {
   expiresAt      DateTime
   verifiedAt     DateTime?
   failedAttempts Int                    @default(0)
+  /// What the code was requested for. Null = untargeted action, or a client that does not send a target.
+  targetId       String?
+  /// Set when an action used the code. A used code cannot authorise anything else.
+  consumedAt     DateTime?
+  /// Set when that action then failed transiently: only the identical request may retry.
+  requestHash    String?
   createdAt      DateTime               @default(now())
   updatedAt      DateTime               @updatedAt
 
@@ -370,6 +417,8 @@ model OpsAuditLog {
   summary           Json?
   chainHash         String
   previousChainHash String?
+  /// 1 = original hash (no actor/action/IP); 2 = covers the whole entry. See ops-audit-chain.ts.
+  hashVersion       Int             @default(1)
   createdAt         DateTime        @default(now())
 
   @@index([opsUserId, createdAt])
@@ -531,6 +580,7 @@ model ProductVariant {
   updatedAt      DateTime    @updatedAt
 
   @@index([productId])
+  @@index([productId, sortOrder])
   @@index([sku])
 }
 
@@ -544,17 +594,42 @@ model Inventory {
   updatedAt         DateTime       @updatedAt
 }
 
+/// Append-only ledger of every change to Inventory.quantity.
+///
+/// One row per (cause, variant). `idempotencyKey` is derived DETERMINISTICALLY from the
+/// cause and its reference (e.g. `sale:<orderId>:<variantId>`) — never a random UUID —
+/// so a BullMQ retry, a redelivered webhook, a double-clicked admin button and a sweeper
+/// racing each other all compute the SAME key and collide on the unique index instead of
+/// moving the stock twice. Rows are never updated or deleted; a mistake is corrected with
+/// a compensating movement. Written only by applyStockMovement().
 model InventoryAdjustment {
-  id            String   @id @default(uuid())
-  variantId     String
-  variant       ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
-  delta         Int
-  quantityAfter Int
-  reason        String?
-  adminUserId   String?
-  createdAt     DateTime @default(now())
+  id              String            @id @default(uuid())
+  variantId       String
+  variant         ProductVariant    @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  type            StockMovementType @default(MANUAL_ADJUST)
+  delta           Int
+  /// Snapshot of Inventory.quantity before this movement. Nullable only because rows
+  /// written before the ledger existed cannot know it.
+  quantityBefore  Int?
+  quantityAfter   Int
+  reason          String?
+  /// Actor identity. `actorLabel` is denormalised on purpose so history survives staff
+  /// offboarding and admin-user deletion.
+  actorType       StockActorType    @default(SYSTEM)
+  adminUserId     String?
+  actorLabel      String?
+  /// The document that caused the movement — exactly one is set for non-manual types.
+  orderId         String?
+  returnRequestId String?
+  /// Groups one bulk edit / CSV import / reconciliation run into a single operation.
+  batchId         String?
+  idempotencyKey  String?           @unique
+  createdAt       DateTime          @default(now())
 
   @@index([variantId, createdAt])
+  @@index([orderId])
+  @@index([batchId])
+  @@index([type, createdAt])
 }
 
 model Cart {
@@ -617,6 +692,11 @@ model Order {
   total           Int
   notes              String?
   paymentMode        PaymentMode          @default(PREPAID)
+  /// Whether the delivery layer applied when this order was placed (see
+  /// DeliveryModeState). Stamped once at creation and never updated: everything after
+  /// checkout follows THIS value, not the live switch, so flipping the switch cannot
+  /// strand an order in flight. false = the lifecycle ends at CONFIRMED.
+  deliveryEnabled    Boolean              @default(true)
   courierCompanyId              Int?
   shiprocketOrderId             String?
   selectedShippingProvider      ShippingProvider?
@@ -636,11 +716,13 @@ model Order {
   shipment           Shipment?
   statusHistory      OrderStatusHistory[]
   invoice            Invoice?
+  cancelledInvoices CancelledInvoice[]
   coupons            Coupon[]
   couponUsages       CouponUsage[]
   returnRequests     ReturnRequest[]
   reviews            Review[]
   creditNotes        CreditNote[]
+  manualRefunds      ManualRefund[]
   createdAt          DateTime             @default(now())
   updatedAt          DateTime             @updatedAt
 
@@ -703,11 +785,33 @@ model Payment {
   capturedAt        DateTime?
   refundPendingAmountPaise Int      @default(0)
   refundedAmountPaise Int           @default(0)
+  /// Money recorded as owed back on an order that was NOT cancelled (approved return,
+  /// admin partial refund) and not paid back yet. A cancelled order owes everything
+  /// captured, so its debt is derived instead (src/modules/orders/refund-owed.ts).
+  refundOwedPaise   Int             @default(0)
+  refundOwedSince   DateTime?
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
 
   @@index([providerOrderId])
   @@index([providerPaymentId])
+}
+
+/// A refund the merchant paid outside the payment gateway (cash, UPI, bank transfer).
+/// Append-only evidence: one row per payout, never updated.
+model ManualRefund {
+  id             String             @id @default(uuid())
+  orderId        String
+  order          Order              @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  amountPaise    Int
+  method         ManualRefundMethod
+  /// UPI/UTR number, receipt number, or who handed over the cash.
+  reference      String
+  adminUserId    String
+  idempotencyKey String             @unique
+  createdAt      DateTime           @default(now())
+
+  @@index([orderId])
 }
 
 model Shipment {
@@ -861,6 +965,36 @@ model Review {
   @@index([approved])
 }
 
+/// Head of a durable audit hash chain. Updating this row takes its row lock, which is
+/// what serialises appends across API replicas and workers.
+model AuditChainHead {
+  id        String   @id @default(uuid())
+  chain     String   @unique
+  sequence  Int
+  chainHash String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// Entries of the durable audit hash chains (see src/common/audit/audit-chain.ts).
+/// `payload` is TEXT, not JSONB: the hash covers the exact bytes and JSONB reorders keys.
+model AuditChainEntry {
+  id           String   @id @default(uuid())
+  chain        String
+  sequence     Int
+  /// GENESIS | ENTRY | CHECKPOINT
+  kind         String
+  payload      String
+  previousHash String
+  chainHash    String
+  /// Identifies (without revealing) the HMAC key, so a rotated key is reported as such.
+  keyId        String
+  createdAt    DateTime @default(now())
+
+  @@unique([chain, sequence])
+  @@index([chain, createdAt])
+}
+
 model NotificationLog {
   id                String              @id @default(uuid())
   channel           NotificationChannel
@@ -876,6 +1010,22 @@ model NotificationLog {
   @@index([createdAt])
 }
 
+/// Our own "the provider already accepted this message" record, one row per
+/// queue job + channel. MSG91, Fast2SMS and the Meta WhatsApp Cloud API have no
+/// idempotency key, so a retried job must check here before it sends (and bills) again.
+model NotificationAcceptance {
+  id                String              @id @default(uuid())
+  /// `<jobId>:<job creation ms>:<channel>`. The creation time is part of the key because
+  /// BullMQ's automatic ids restart from 1 after a Redis flush.
+  dedupeKey         String              @unique
+  channel           NotificationChannel
+  provider          String
+  providerMessageId String?
+  acceptedAt        DateTime            @default(now())
+
+  @@index([acceptedAt])
+}
+
 model Invoice {
   id                String      @id @default(uuid())
   orderId           String      @unique
@@ -885,8 +1035,28 @@ model Invoice {
   gstBreakdown      Json?
   irnNumber         String?
   einvoiceQrUrl     String?
+  /// Everything the invoice printed when it was issued (InvoiceDocumentSnapshot). Re-rendering
+  /// uses this, never the live catalogue or settings. Null: issued before snapshots existed.
+  documentSnapshot  Json?
   issuedAt          DateTime    @default(now())
   creditNotes       CreditNote[]
+}
+
+/// An invoice replaced by a new one because the order changed before dispatch. Its number stays
+/// used (CGST Rule 46(b)) and is reported as cancelled.
+model CancelledInvoice {
+  id                      String   @id @default(uuid())
+  orderId                 String
+  order                   Order    @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  invoiceNumber           String   @unique
+  replacedByInvoiceNumber String
+  pdfUrl                  String
+  /// What the cancelled invoice printed. Null when it was issued before snapshots existed.
+  documentSnapshot        Json?
+  issuedAt                DateTime
+  cancelledAt             DateTime @default(now())
+
+  @@index([orderId])
 }
 
 model CreditNote {
@@ -899,6 +1069,10 @@ model CreditNote {
   amountPaise           Int
   reason                String
   pdfUrl                String?
+  /// The refund this note documents. Unique, so one refund can never get two notes.
+  refundKey             String?  @unique
+  /// Everything the note printed when it was issued (CreditNoteDocument).
+  documentSnapshot      Json?
   issuedAt              DateTime @default(now())
 
   @@index([orderId])
@@ -964,6 +1138,9 @@ model OutboxMessage {
   attemptCount Int         @default(0)
   publishedAt DateTime?
   lastError   String?
+  /// Dispatch lease. A PENDING row is claimed by setting this into the future; if the
+  /// worker dies the lease expires and the next sweep picks the row up again.
+  lockedUntil DateTime?
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
 
@@ -1026,6 +1203,20 @@ model MaintenanceState {
   phase           String?
   pendingUntil    DateTime?
   activatedAt     DateTime?
+  reason          String?
+  setByOpsUserId  String?
+  setAt           DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+}
+
+/// Durable delivery on/off switch, set only from the ops console via
+/// `POST /api/v1/ops/delivery-mode`. Singleton row; NO row means delivery is enabled.
+/// It decides how NEW checkouts behave. Existing orders follow `Order.deliveryEnabled`.
+/// Read through `common/reliability/delivery-mode.ts`.
+model DeliveryModeState {
+  id              String    @id @default(uuid())
+  singletonKey    String    @unique @default("singleton")
+  deliveryEnabled Boolean   @default(true)
   reason          String?
   setByOpsUserId  String?
   setAt           DateTime  @default(now())

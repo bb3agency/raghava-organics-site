@@ -125,7 +125,7 @@ These must be set in `.env` (or VPS secrets manager) before the process starts. 
 ### Security Salts and Integrity Keys
 
 **`AUDIT_ANCHOR_SECRET`**
-- **What:** HMAC secret used to sign each ops audit log entry's chain hash, creating a tamper-evident linked chain. If an attacker modifies a past audit row, the chain hash verification fails.
+- **What:** HMAC secret used to sign each admin audit log entry's chain hash (the ops audit log uses an unkeyed SHA-256 chain, see `OPS_CONTROL_PLANE_GUIDE.md` 2.5), creating a tamper-evident linked chain. If an attacker modifies a past audit row, the chain hash verification fails.
 - **Mechanism:** `src/common/plugins/observability.plugin.ts` `appendAuditLog()`. Falls back to `JWT_SECRET` if not set — set it independently in production so audit integrity is not coupled to token rotation.
 - **Generation:** `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`
 - **Rotation:** The chain hash of all existing rows is based on the old secret. After rotation, existing rows can no longer be verified with the new secret. Only rotate in case of compromise; treat it as permanent.
@@ -219,7 +219,8 @@ These are runtime tuning values — safe to adjust without security concern.
 | `HOT_SKU_COOLDOWN_SECONDS` | Cooldown after hot SKU purchase | `30` |
 | `HOT_SKU_SHARD_COUNT` | Redis shard count for hot SKU counters | `8` |
 | `CART_RESERVATION_TTL_MINUTES` | How long a cart reservation holds stock | `15` |
-| `RECONCILIATION_AUTO_HEAL_ISSUES` | Issue types the reconciliation worker auto-resolves (comma-separated). Unset = default safe set: `PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED`, `REFUNDED_STATUS_MISMATCH`, `STALE_PENDING_PAYMENT` (also heals stale `PAYMENT_FAILED` abandon), plus the Razorpay capture reconciliation actions `RAZORPAY_CAPTURE_WEBHOOK_MISSING` (re-drive `payment.captured`) and `RAZORPAY_ORPHAN_CAPTURE` (queue `refund-orphan-capture`) — see `REFUND_LIFECYCLE.md` §9. Empty string = disable all auto-heals. `ORDER_SHIPPED_WITHOUT_SHIPMENT` is **not** in the default set (manual review). | *(default safe set when unset)* |
+| `CART_RESERVATION_MAX_HOLD_MINUTES` | Longest one cart may keep renewing the same hold, from when it was first taken. Optional, default `120`; never shorter than the TTL | `120` |
+| `RECONCILIATION_AUTO_HEAL_ISSUES` | Issue types the reconciliation worker auto-resolves (comma-separated). Unset = default safe set: `PAYMENT_CAPTURED_ORDER_NOT_CONFIRMED`, `REFUNDED_STATUS_MISMATCH`, `STALE_PENDING_PAYMENT`, `STALE_PAYMENT_FAILED` (own key since 2026-12-23; a store with an explicit list must add it to keep cancelling abandoned failed payments), `CONFIRMED_ORDER_NOT_PROCESSED` (re-queue stock deduction, invoice and messages), plus the Razorpay capture reconciliation actions `RAZORPAY_CAPTURE_WEBHOOK_MISSING` (re-drive `payment.captured`) and `RAZORPAY_ORPHAN_CAPTURE` (queue `refund-orphan-capture`) — see `REFUND_LIFECYCLE.md` §9. Empty string = disable all auto-heals. `ORDER_SHIPPED_WITHOUT_SHIPMENT` is **not** in the default set (manual review). | *(default safe set when unset)* |
 | `WEBHOOK_INBOX_RECLAIM_AFTER_MINUTES` | How long a `WebhookInboxEvent` row may sit in `PROCESSING` before the `reclaim-stuck-webhook-inbox` sweep (reconciliation queue, every 5 min) re-drives it through the outbox using the `redriveSpec` stored at claim time. Covers a crash between the inbox claim and the outbox write. Re-drive is idempotent: the outbox `jobId` is deterministic per event, so an event whose outbox row already exists is only moved to `ENQUEUED`. **Workers process only**. | `10` |
 | `WEBHOOK_INBOX_RECLAIM_MAX_ATTEMPTS` | Failed re-drive attempts (`reclaimAttempts`) before the sweep moves the row to `FAILED` (Admin → Analytics → inbox failures) and sends a terminal `WEBHOOK_PROCESSING` alert. Rows with no stored `redriveSpec` (written before this release) go straight to `FAILED` for operator canonical replay. **Workers process only**. | `3` |
 | `RESTART_PAYMENT_DRAIN_TIMEOUT_MS` | Max time (ms) the `scheduled-process-restart` BullMQ job waits for all `PENDING_PAYMENT` orders to reach a terminal state before proceeding with the restart. If the timeout elapses, a `ProcessRestartPaymentDrainTimeout` alert is sent and the restart proceeds anyway. **Workers process only** — not consumed by the API process. Set lower (e.g. `10000`) in staging/test environments. | `300000` (5 min) |
@@ -301,8 +302,9 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 - **What:** Scheduled Razorpay capture reconciliation (`reconciliation:razorpay-capture-reconcile`, every 30 min). Pages Razorpay's captured payments for the last 48 h and heals captures whose `payment.captured` webhook never arrived (or refunds orphan captures our checkout created). See `REFUND_LIFECYCLE.md` §9.
 - **Default:** `true` — but only ever active when `PAYMENT_PROVIDER=razorpay`. `false`/`0` removes the job schedule on the next API restart (the worker also re-checks per run). DB overlay, restart to apply.
 
-**`PAYMENT_PROVIDER_FAILOVER_ENABLED`**, **`PAYMENT_CB_FAILURE_THRESHOLD`**, **`PAYMENT_CB_COOLDOWN_MS`**
+**`PAYMENT_CB_FAILURE_THRESHOLD`**, **`PAYMENT_CB_COOLDOWN_MS`**
 - **What:** Circuit-breaker controls for the payment provider. If the provider fails `THRESHOLD` times, it trips open and returns errors immediately for `COOLDOWN_MS` milliseconds before retrying.
+- **Retired:** `PAYMENT_PROVIDER_FAILOVER_ENABLED` never did anything and has been removed. Razorpay is the only payment gateway implemented, so there is nothing to fail over to. A value still stored in Ops config is ignored.
 
 ---
 
@@ -335,7 +337,7 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 - **What:** IP allowlists for shipping webhook endpoints, same defense-in-depth pattern as Razorpay.
 
 **`SHIPPING_PROVIDER_FAILOVER_ENABLED`**, **`SHIPPING_CB_FAILURE_THRESHOLD`**, **`SHIPPING_CB_COOLDOWN_MS`**
-- **What:** Circuit-breaker controls per shipping provider. In dual-provider mode, each provider maintains its own process-local circuit breaker — if one trips open, the other continues serving requests.
+- **What:** Circuit-breaker controls per shipping provider. In dual-provider mode, each provider maintains its own process-local circuit breaker — if one trips open, the other continues serving requests. An empty, zero, negative or non-numeric threshold or cooldown falls back to 5 failures / 30000 ms.
 
 ---
 
@@ -410,6 +412,12 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 - **What:** Legacy TOTP enforcement switch — no longer has any effect. Ops MFA is now implemented as a mandatory email OTP challenge on every privileged write action (`ops:write`); there is no per-user or org-level toggle. Key is retained in env contract for backward-compat but is not read by any live auth path.
 - **Values:** `true` | `false`. **Ignored at runtime.**
 
+**`OPS_IP_ALLOWLIST_ENFORCED`**
+- **What:** Refuses ops sign-in and console requests from addresses outside the operator's `ipAllowlist`. While `false`, such requests are allowed, logged and written to the audit log as `IP_ALLOWLIST_VIOLATION`. Operators with an empty list are never restricted.
+- **Values:** `true` | `false`. Default `false`.
+- **Where:** `.env` only. It cannot be changed from the ops console, so a lock-out can always be undone from the server. Restart the API after changing it.
+- **Before enabling:** follow the steps in `OPS_CONTROL_PLANE_GUIDE.md` 2.5.1. It depends on `TRUSTED_PROXY_ALLOWLIST_CIDR` being right.
+
 **`OPS_METRICS_TOKEN`**
 - **What:** Static bearer token sent as `x-ops-token` header to access `GET /api/v1/ops/metrics` (Prometheus scrape endpoint). Plain string comparison — not a JWT. Configure your Prometheus scraper to send this in its scrape config.
 - **Generation:** `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`
@@ -424,7 +432,9 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
   - If `socket.remoteAddress` is in this CIDR → trust `X-Forwarded-For` as the real client IP.
   - If not → use `socket.remoteAddress` directly (direct connection, no proxy — spoofed headers ignored).
 - **Format:** e.g. `10.0.0.1/32` (your nginx/LB IP).
-- **Why important:** Required for accurate request IP logging and webhook IP allowlist enforcement.
+- **Behind Cloudflare:** also list Cloudflare's published ranges, or have Nginx restore the visitor address. Otherwise the client IP is a Cloudflare edge server.
+- **If empty:** no forwarded header is trusted, and every visitor has the address of Nginx or the Docker gateway. Per-IP rate limits are then shared by all visitors.
+- **Why important:** Required for accurate request IP logging, per-IP rate limits, and the webhook and ops IP allowlists.
 
 **`REPLAY_APPROVAL_TOKEN`**
 - **What:** Bearer token required to call the analytics data replay endpoints (`POST /api/v1/admin/analytics/replay`). Prevents accidental or unauthorized replay of analytics pipelines. Plain string comparison.
@@ -432,8 +442,8 @@ These are stored AES-256-GCM encrypted in the `OpsConfigSecret` table and applie
 - **Rotation:** Update via Ops UI, restart, communicate new token to whoever runs replays.
 
 **`REPLAY_AUDIT_RETENTION_DAYS`**
-- **What:** Number of days to retain replay audit NDJSON log files on disk.
-- **Default:** `30`.
+- **What:** Number of days to keep replay audit entries in Postgres (`AuditChainEntry`). Older entries are replaced by a signed checkpoint, so the chain still verifies. NDJSON files written by older versions are kept as they are.
+- **Default:** `90`.
 
 **`INVOICE_STORAGE_ROOT`**
 - **What:** Filesystem path where PDF GST invoices are stored. Must be writable by the process user. Only relevant when `FEATURE_GST_INVOICING_ENABLED=true`.

@@ -23,7 +23,9 @@ import {
   type OrderBoardColumnKey,
 } from "@/lib/admin-api";
 import { formatAdminDate, formatPaise } from "@/lib/admin-format";
+import { DELIVERY_OFF_ORDER_SHORT, isDeliveryOrder } from "@/lib/delivery-mode";
 import { getApiErrorMessage } from "@/lib/error-messages";
+import { createRequestSequence, runLatest } from "@/lib/request-sequence";
 import { useAuthenticatedApi } from "@/hooks/use-authenticated-api";
 import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -116,7 +118,12 @@ function OrderCard({ order }: { order: AdminBoardOrderItem }) {
       </p>
 
       {/* Ship status / action */}
-      {order.isLocalDelivery ? (
+      {!isDeliveryOrder(order) ? (
+        <div className="flex items-center gap-1.5 rounded-lg bg-muted px-2 py-1">
+          <CheckCircle2 className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="text-xs font-medium text-muted-foreground">{DELIVERY_OFF_ORDER_SHORT}</span>
+        </div>
+      ) : order.isLocalDelivery ? (
         <div className="flex items-center gap-1.5 rounded-lg bg-success/10 px-2 py-1">
           <Truck className="h-3 w-3 shrink-0 text-success " />
           <span className="text-xs font-medium text-success ">
@@ -213,7 +220,7 @@ function BoardColumn({
 }) {
   const meta = COLUMN_META[columnKey];
   const Icon = meta.icon;
-  const actionNeeded = orders.filter((o) => o.canShipNow).length;
+  const actionNeeded = orders.filter((o) => o.canShipNow && isDeliveryOrder(o)).length;
 
   return (
     <div className="flex w-[17rem] shrink-0 flex-col rounded-2xl border border-border bg-muted/30">
@@ -266,7 +273,6 @@ function MobileColumnPicker({
     <div
       ref={scrollRef}
       className="scrollbar-none flex gap-2 overflow-x-auto pb-1"
-      style={{ scrollbarWidth: "none" }}
     >
       {ORDER_BOARD_COLUMNS.map((key) => {
         const meta = COLUMN_META[key];
@@ -315,34 +321,36 @@ export function AdminOrderBoard() {
   const [board, setBoard] = useState<AdminOrderBoard | null>(null);
   const [loadedAt, setLoadedAt] = useState<Date | null>(null);
   const [mobileCol, setMobileCol] = useState<OrderBoardColumnKey>("CONFIRMED");
+  const [sequence] = useState(createRequestSequence);
 
   const load = useCallback(
     async (silent = false) => {
       if (silent) setRefreshing(true);
       else setLoading(true);
       setError(null);
-      try {
-        const response = await api<AdminOrderBoard>("/admin/orders/board");
-        const normalized: AdminOrderBoard = {
-          columns: Object.fromEntries(
-            ORDER_BOARD_COLUMNS.map((key) => [
-              key,
-              Array.isArray(response?.columns?.[key])
-                ? response.columns[key]
-                : [],
-            ]),
-          ) as Record<OrderBoardColumnKey, AdminBoardOrderItem[]>,
-        };
-        setBoard(normalized);
-        setLoadedAt(new Date());
-      } catch (err) {
-        setError(getApiErrorMessage(err));
-      } finally {
-        setLoading(false);
-        setRefreshing(false);
-      }
+      await runLatest(sequence, () => api<AdminOrderBoard>("/admin/orders/board"), {
+        success: (response) => {
+          const normalized: AdminOrderBoard = {
+            columns: Object.fromEntries(
+              ORDER_BOARD_COLUMNS.map((key) => [
+                key,
+                Array.isArray(response?.columns?.[key])
+                  ? response.columns[key]
+                  : [],
+              ]),
+            ) as Record<OrderBoardColumnKey, AdminBoardOrderItem[]>,
+          };
+          setBoard(normalized);
+          setLoadedAt(new Date());
+        },
+        error: (err) => setError(getApiErrorMessage(err)),
+        settled: () => {
+          setLoading(false);
+          setRefreshing(false);
+        },
+      });
     },
-    [api],
+    [api, sequence],
   );
 
   useEffect(() => {

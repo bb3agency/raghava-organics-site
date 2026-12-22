@@ -12,20 +12,46 @@ import type { CheckoutPaymentMode } from "@/lib/orders-api";
 // ── Retryable errors ─────────────────────────────────────────────────────────
 
 /**
+ * `details.hintKey` of a 409 CONFLICT that does not tell us the request was refused:
+ * - `request_in_progress`: the same request is still running;
+ * - `request_failed`: the label older backends put on every CONFLICT, running or refused.
+ */
+const UNSETTLED_CONFLICT_HINTS: ReadonlySet<unknown> = new Set([
+  undefined,
+  "request_in_progress",
+  "request_failed",
+]);
+
+/**
  * True when the request may have reached (or may still be running on) the
  * backend and the SAME request should be retried with the SAME idempotency key:
- * client timeout, network failure, 5xx/503, and 409 "already processing".
- * 4xx answers are final — the backend caches them against the key, so retrying
- * a corrected request needs a fresh key.
+ * client timeout, network failure, 5xx/503, and a 409 for a request that is still
+ * being processed. Any other CONFLICT ("another refund is not finished yet") is a
+ * refusal: nothing happened, and trying again is a new request with a new key.
  */
 export function isRetryableCheckoutError(error: unknown): boolean {
   if (error instanceof ApiError) {
     if (error.code === "REQUEST_TIMEOUT" || error.status === 408) return true;
-    if (error.status === 409 && error.code === "CONFLICT") return true;
+    if (error.status === 409 && error.code === "CONFLICT") {
+      return UNSETTLED_CONFLICT_HINTS.has(error.details?.hintKey);
+    }
     return error.status >= 500;
   }
   // fetch() rejects with a TypeError on network failure (offline, DNS, reset).
   return error instanceof TypeError;
+}
+
+/**
+ * Whether the next identical try must send the same idempotency key.
+ * `outcomeUnknown`: an earlier try with this key may have gone through. A rate limit or an
+ * ended session is answered before the backend looks the key up, so it says nothing about
+ * that try, and a new key could then perform the action twice.
+ */
+export function keepsIdempotencyKey(error: unknown, outcomeUnknown: boolean): boolean {
+  if (isRetryableCheckoutError(error)) return true;
+  return (
+    outcomeUnknown && error instanceof ApiError && (error.status === 401 || error.status === 429)
+  );
 }
 
 /** Outcome unknown: the order may have been created even though we got no answer. */
@@ -108,6 +134,8 @@ export interface SubmitAttemptKeys {
   prepareKey: string;
   /** Set after a retryable failure: the next identical submit replays these keys. */
   reusable: boolean;
+  /** An earlier try with these keys may have gone through. */
+  outcomeUnknown?: boolean;
 }
 
 /**
@@ -132,7 +160,8 @@ export function settleSubmitAttemptKeys(
   keys: SubmitAttemptKeys,
   error: unknown,
 ): SubmitAttemptKeys {
-  return { ...keys, reusable: isRetryableCheckoutError(error) };
+  const keep = keepsIdempotencyKey(error, keys.outcomeUnknown ?? false);
+  return { ...keys, reusable: keep, outcomeUnknown: keep };
 }
 
 export interface CheckoutFingerprintInput {
@@ -189,6 +218,11 @@ export async function confirmWithRetry<T>(
 // ── Submit button state ──────────────────────────────────────────────────────
 
 export interface CheckoutSubmitStateInput {
+  /**
+   * Live delivery switch. While false there is no quote to wait for and nothing about delivery
+   * may block the button; only online payment is offered. Missing means delivery is on.
+   */
+  deliveryEnabled?: boolean;
   submitting: boolean;
   configAvailable: boolean;
   belowMinOrder: boolean;
@@ -213,6 +247,10 @@ export interface CheckoutSubmitState {
  * quote exists for this pincode/mode — the customer must see the delivery
  * charge before committing to a COD total. Prepaid can continue without a
  * quote: Razorpay shows the backend-computed amount before anything is paid.
+ *
+ * With delivery switched off none of the delivery conditions apply. They are skipped here, not
+ * just left unset by the caller, so a quote still in flight when the switch flips cannot leave
+ * the button stuck.
  */
 export function getCheckoutSubmitState(input: CheckoutSubmitStateInput): CheckoutSubmitState {
   const blocked = (label: string, shortLabel = label): CheckoutSubmitState => ({
@@ -225,6 +263,9 @@ export function getCheckoutSubmitState(input: CheckoutSubmitStateInput): Checkou
   if (input.submitting) return blocked("Processing…");
   if (!input.configAvailable) return blocked("Store settings unavailable", "Unavailable");
   if (input.belowMinOrder) return blocked("Minimum order not met");
+  if (input.deliveryEnabled === false) {
+    return { disabled: false, label: "Place Order — Pay Online", shortLabel: "Place order" };
+  }
   if (input.blockedLocalDelivery) return blocked("Remove undeliverable items to continue", "Remove items");
   if (input.pincodeComplete && input.shippingQuoteLoading) {
     return blocked("Calculating delivery…", "Calculating…");
@@ -300,4 +341,100 @@ export function shouldRedirectPaymentToLogin({
   if (!isReady || !orderId) return false;
   if (accessToken) return false;
   return sessionStatus !== "checking";
+}
+
+// ── Delivery switch (GET /store/config → deliveryEnabled) ────────────────────
+
+export interface CheckoutTotalInput {
+  deliveryEnabled: boolean;
+  /** `cart.total` from the backend (after discount, before delivery). */
+  cartTotalPaise: number;
+  /** Delivery charge of the quote for the current pincode + mode; null when there is none. */
+  quotedShippingPaise: number | null;
+}
+
+/**
+ * Total shown at checkout. With delivery off it is the backend's cart total and nothing else,
+ * even if a quote from before the flip is still in memory.
+ */
+export function resolveCheckoutTotalPaise({
+  deliveryEnabled,
+  cartTotalPaise,
+  quotedShippingPaise,
+}: CheckoutTotalInput): number {
+  if (!deliveryEnabled || quotedShippingPaise === null) return cartTotalPaise;
+  return Math.max(cartTotalPaise + quotedShippingPaise, 0);
+}
+
+export interface DeliveryQuoteFields {
+  selectedShippingProvider?: "DELHIVERY" | "SHIPROCKET" | "LOCAL";
+  shippingChargePaise?: number;
+  courierCompanyId?: number;
+}
+
+/**
+ * Quote fields for the order request. While delivery is off the only one is the zero charge the
+ * customer was shown: if the switch is turned on before the order is placed, the backend
+ * compares it with the real charge and answers PRICE_CHANGED instead of charging more.
+ */
+export function buildDeliveryQuoteFields(
+  deliveryEnabled: boolean,
+  quote: {
+    selectedShippingProvider?: DeliveryQuoteFields["selectedShippingProvider"];
+    shippingCharge: number;
+    courierCompanyId?: number;
+  } | null,
+): DeliveryQuoteFields {
+  if (!deliveryEnabled) return { shippingChargePaise: 0 };
+  return {
+    selectedShippingProvider: quote?.selectedShippingProvider,
+    shippingChargePaise: quote?.shippingCharge,
+    courierCompanyId: quote?.courierCompanyId,
+  };
+}
+
+interface DeliverySwitchReading {
+  deliveryEnabled: boolean;
+  configAvailable: boolean;
+}
+
+/** How long Place Order waits for the settings re-check before going ahead without it. */
+export const DELIVERY_SWITCH_CHECK_TIMEOUT_MS = 3_000;
+
+/**
+ * Re-reads the store settings right before an order is placed and reports whether delivery was
+ * switched on or off since the page was rendered. The customer must then review the new total
+ * instead of paying one they did not see. If the settings cannot be read in time this answers
+ * false: the backend still validates the order, and a slow settings call must not block sales.
+ */
+export async function hasDeliverySwitchFlipped(
+  renderedDeliveryEnabled: boolean,
+  refresh: () => Promise<DeliverySwitchReading>,
+  timeoutMs: number = DELIVERY_SWITCH_CHECK_TIMEOUT_MS,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs);
+  });
+  try {
+    const fresh = await Promise.race([refresh().catch(() => null), timeout]);
+    return fresh !== null && fresh.configAvailable && fresh.deliveryEnabled !== renderedDeliveryEnabled;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * A 4xx on submit may mean the switch flipped between the check and the request (for example
+ * COD refused because delivery is now off). Worth re-reading the settings; sign-in problems and
+ * price changes have their own handling.
+ */
+export function shouldRecheckDeliverySwitch(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 401 &&
+    error.status !== 408
+  );
 }

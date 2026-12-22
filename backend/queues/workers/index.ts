@@ -27,6 +27,7 @@ import { createReconciliationWorker } from './reconciliation.worker';
 import { createDeadLetterWorker } from './dead-letter.worker';
 import { attachWorkerLogging } from './worker-logging';
 import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
+import { adoptLegacyCreditNotes } from '../../src/modules/invoices/generate-credit-note';
 import { SYSTEM_RESTART_CHANNEL } from '../../src/common/restart/system-restart';
 
 dotenv.config();
@@ -205,7 +206,9 @@ async function bootstrapWorkers(): Promise<void> {
   const logger = pino();
   // Advisory only (production): the worker process shares one pool across all workers.
   warnIfDatabasePoolUnsized(logger, 'workers');
-  logger.info({
+  // Saved settings that did not reach this process are worth a warning, not a line nobody reads.
+  const overlayIncomplete = overlayReport.failedKeys.length > 0 || overlayReport.skippedUnknownKeys.length > 0;
+  logger[overlayIncomplete ? 'warn' : 'info']({
     appliedKeys: overlayReport.appliedKeys,
     skippedBootstrapKeys: overlayReport.skippedBootstrapKeys,
     skippedUnknownKeys: overlayReport.skippedUnknownKeys,
@@ -351,6 +354,28 @@ async function bootstrapWorkers(): Promise<void> {
     });
   }
 
+  // The deploy migrates while the previous workers still run, so a credit note they issued after
+  // the migration is only in the order history. They are stopped by now: copy those over.
+  try {
+    const adopted = await adoptLegacyCreditNotes(prismaClient);
+    if (adopted > 0) {
+      logger.info({ adopted }, 'Copied credit notes issued by the previous release into the credit note table');
+    }
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    logger.error({ err: errorMessage }, 'Copying credit notes of the previous release failed; retried at the next start');
+    void sendTechnicalFailureAlert({
+      prisma: prismaClient,
+      template: 'LegacyCreditNoteCatchUp',
+      channel: 'UNKNOWN',
+      recipient: 'worker-runtime',
+      errorMessage,
+      failureStage: 'CORE_LOGIC',
+      domain: 'workers',
+      component: 'legacy-credit-note-catch-up'
+    });
+  }
+
   // be-rel-08: every worker shares the single process-wide PrismaClient so the
   // worker process holds one connection pool (closed by shutdown()) instead of
   // eleven. Size it with `connection_limit` in DATABASE_URL.
@@ -362,7 +387,8 @@ async function bootstrapWorkers(): Promise<void> {
     undefined,
     undefined,
     undefined,
-    sharedWorkerDeps
+    // The shared client doubles as the products-list cache invalidator after a sale.
+    { ...sharedWorkerDeps, redis: workerRedis }
   );
   const shippingWorker = createShippingWorker(workerRedis, undefined, sharedWorkerDeps);
   const notificationsWorker = createNotificationsWorker(workerRedis, sharedWorkerDeps);

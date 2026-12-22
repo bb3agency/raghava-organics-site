@@ -1,22 +1,33 @@
 import { Queue, Worker, type ConnectionOptions } from 'bullmq';
+import type Redis from 'ioredis';
+import pino from 'pino';
 import { type Prisma, PrismaClient as RealPrismaClient } from '@prisma/client';
 import { sendTechnicalFailureAlert } from '../../src/modules/notifications/notification-failure-alert';
 import { canTransitionOrder } from '@common/orders/order-state-machine';
 import { mapPaymentEventToStatuses } from '@common/orders/webhook-status-mappers';
 import { REFUND_NOTE } from '@common/payments/refund-retry-policy';
+import { orderHasDelivery } from '@common/reliability/delivery-mode';
 import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { type InvoiceStorageAdapter } from '@common/interfaces/invoice-storage.interface';
 import { createInvoiceStorageProvider } from '@modules/invoices/invoice-storage-provider';
-import { renderCreditNotePdfBuffer } from '@modules/invoices/invoice-renderer';
-import {
-  resolveInvoiceLogo,
-  generateInvoiceForOrder,
-  resolveSellerProfileOrThrow,
-  type ShippingAddress
-} from '@modules/invoices/generate-invoice';
+import { generateCreditNoteForOrder, type CreditNoteRefund } from '@modules/invoices/generate-credit-note';
+import { generateInvoiceForOrder } from '@modules/invoices/generate-invoice';
 import { finalizeCouponUsageForOrder, releaseCouponUsageForOrder } from '@common/coupons/coupon-usage';
+import { lockOrderRow } from '@common/orders/lock-order-row';
+import { restockOnFullRefund } from '@common/orders/restock-on-full-refund';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
+import {
+  applyStockMovements,
+  buildStockIdempotencyKey,
+  InsufficientStockError,
+  MissingInventoryRowError,
+  type StockMovementInput
+} from '@common/inventory/apply-stock-movement';
+import { invalidateProductsListCache } from '@common/cache/products-list-cache';
+import { checkCapturedAmount } from './captured-amount-check';
+import { resolveRefundedCaptureIssues } from './razorpay-capture-reconcile';
+import { reportSoldStockShortage } from './sold-stock-shortage';
 
 type OrderStatus =
   | 'PENDING_PAYMENT'
@@ -51,6 +62,22 @@ const PAYMENT_STATUS = {
   PARTIALLY_REFUNDED: 'PARTIALLY_REFUNDED'
 } as const satisfies Record<PaymentStatus, PaymentStatus>;
 
+/**
+ * Triggers of the job that runs the side effects of an order BORN confirmed (COD, or
+ * confirm-prepaid). The history row written under the same trigger is the "done" marker.
+ */
+const BORN_CONFIRMED_TRIGGERS: ReadonlySet<string> = new Set(['COD_ORDER_CREATED', 'PREPAID_CONFIRMED']);
+
+/** Still in the store: a sale that cannot be honoured is cancelled (and refunded). */
+const NOT_YET_SHIPPED_STATUSES: ReadonlySet<string> = new Set([ORDER_STATUS.CONFIRMED, ORDER_STATUS.PROCESSING]);
+
+/** The goods have left the store. The sale is a fact and can no longer be cancelled for stock. */
+const LEFT_THE_STORE_STATUSES: ReadonlySet<string> = new Set([
+  ORDER_STATUS.SHIPPED,
+  ORDER_STATUS.OUT_FOR_DELIVERY,
+  ORDER_STATUS.DELIVERED
+]);
+
 const ANALYTICS_EVENT_TYPE = {
   PURCHASE: 'PURCHASE'
 } as const;
@@ -66,29 +93,40 @@ type OrderProcessingWorkerDeps = {
   prisma?: RealPrismaClient;
   Worker?: typeof Worker;
   sendTechnicalFailureAlert?: typeof sendTechnicalFailureAlert;
+  /**
+   * Shared worker Redis client. Supplied so a committed stock movement can drop the
+   * storefront products-list cache; without it the storefront keeps advertising a
+   * sold-out variant for the remainder of the cache TTL.
+   */
+  redis?: Redis;
 };
 
-type PaymentWebhookJobData = {
+/** payment.captured only: what the gateway says it captured (paise). */
+type CapturedAmountJobData = {
+  capturedAmountPaise?: number;
+  capturedCurrency?: string;
+  capturedFeePaise?: number;
+};
+
+type PaymentWebhookJobData = CapturedAmountJobData & {
   event: string;
   providerOrderId: string;
   providerPaymentId: string;
   /** refund.* events only: the refund entity's id and amount (paise). */
   providerRefundId?: string;
   refundAmountPaise?: number;
+  /** refund.* events only: the return request this refund pays for, when it was one. */
+  returnRequestId?: string;
+  /** refund.processed only: nothing of this provider payment is left to refund. */
+  paymentFullyRefunded?: boolean;
   payload?: string;
   payloadMetadata?: Record<string, unknown>;
 };
 
 type GenerateInvoiceJobData = {
   orderId: string;
-};
-
-type GenerateCreditNoteJobData = {
-  orderId: string;
-  reason: string;
-  refundAmountPaise?: number;
-  /** Provider refund the note documents — dedupes redelivered jobs. */
-  providerRefundId?: string;
+  /** Set by an admin edit of the order's items: the issued invoice has to follow. */
+  orderEdited?: boolean;
 };
 
 type ProcessOrderUpdateJobData = {
@@ -109,7 +147,7 @@ type CaptureRecoveryData = {
   payload?: string;
 };
 
-const CREDIT_NOTE_AUDIT_PREFIX = 'CREDIT_NOTE|';
+const workerLog = pino({ name: 'order-processing-worker' });
 
 /**
  * Delayed re-check for a payment.captured that matched no local Payment row.
@@ -126,14 +164,22 @@ export const ORPHAN_CAPTURE_CHECK_JOB = 'orphan-capture-check';
  */
 async function scheduleOrphanCaptureCheck(
   queue: { add: (name: string, data: unknown, opts?: { jobId?: string; delay?: number }) => Promise<unknown> },
-  data: { providerOrderId?: string | null; providerPaymentId?: string | null }
+  data: { providerOrderId?: string | null; providerPaymentId?: string | null } & CapturedAmountJobData
 ): Promise<void> {
   if (!data.providerOrderId || !data.providerPaymentId) {
     return;
   }
   const orphanCheck: OrphanCaptureCheckJobData = {
     providerOrderId: data.providerOrderId,
-    providerPaymentId: data.providerPaymentId
+    providerPaymentId: data.providerPaymentId,
+    // Carried along so the amount is still checked once confirm-prepaid creates the order.
+    ...(data.capturedAmountPaise !== undefined
+      ? {
+          capturedAmountPaise: data.capturedAmountPaise,
+          ...(data.capturedCurrency !== undefined ? { capturedCurrency: data.capturedCurrency } : {}),
+          ...(data.capturedFeePaise !== undefined ? { capturedFeePaise: data.capturedFeePaise } : {})
+        }
+      : {})
   };
   await queue.add(ORPHAN_CAPTURE_CHECK_JOB, orphanCheck, {
     jobId: `orphan-capture-check-${data.providerPaymentId}`,
@@ -144,7 +190,7 @@ export const ORPHAN_CAPTURE_CHECK_DELAY_MS = 45 * 60 * 1000;
 /** Refunds-queue job that refunds a capture with no local order (see refunds.worker.ts). */
 export const REFUND_ORPHAN_CAPTURE_JOB = 'refund-orphan-capture';
 
-type OrphanCaptureCheckJobData = {
+type OrphanCaptureCheckJobData = CapturedAmountJobData & {
   providerOrderId: string;
   providerPaymentId: string;
 };
@@ -167,8 +213,9 @@ function resolveWebhookPayload(data: CaptureRecoveryData): Prisma.InputJsonValue
   return {};
 }
 
+/** Pass the transaction client to make the job part of that transaction. */
 async function enqueueOutboxOrQueue(
-  prisma: RealPrismaClient,
+  prisma: RealPrismaClient | Prisma.TransactionClient,
   queueName: 'notifications' | 'orderProcessing' | 'analytics' | 'refunds',
   jobName: string,
   payload: Record<string, unknown>,
@@ -193,18 +240,23 @@ async function enqueueOutboxOrQueue(
   await queue.add(jobName, payload, safeJobId ? { jobId: safeJobId } : undefined);
 }
 
+type NotificationJob = {
+  name: 'send-email' | 'send-whatsapp' | 'send-sms';
+  payload: Record<string, unknown>;
+  jobId: string;
+};
+
 /**
  * Fans out an AdminNewOrder notification to every ADMIN user who opted in
  * (orderNotificationsEnabled), on each of their selected channels. Channels
  * are per-admin — deliberately NOT routed through send-primary (which uses the
  * store-wide per-template channel map).
  */
-async function enqueueAdminNewOrderNotifications(
-  prisma: RealPrismaClient,
-  notificationsQueue: { add: (name: string, data: Record<string, unknown>, opts?: { jobId?: string }) => Promise<unknown> },
+async function buildAdminNewOrderJobs(
+  tx: Prisma.TransactionClient,
   orderId: string
-): Promise<void> {
-  const order = await prisma.order.findUnique({
+): Promise<NotificationJob[]> {
+  const order = await tx.order.findUnique({
     where: { id: orderId },
     select: {
       id: true,
@@ -216,13 +268,13 @@ async function enqueueAdminNewOrderNotifications(
       user: { select: { firstName: true, lastName: true, email: true } }
     }
   });
-  if (!order) return;
+  if (!order) return [];
 
-  const admins = await prisma.user.findMany({
+  const admins = await tx.user.findMany({
     where: { role: 'ADMIN', isBanned: false, orderNotificationsEnabled: true },
     select: { id: true, email: true, phone: true, orderNotificationChannels: true }
   });
-  if (admins.length === 0) return;
+  if (admins.length === 0) return [];
 
   const shippingName =
     order.shippingAddress && typeof order.shippingAddress === 'object' && !Array.isArray(order.shippingAddress)
@@ -262,30 +314,32 @@ async function enqueueAdminNewOrderNotifications(
     ...(isLocalDelivery ? { deliveryAddress, customerPhone } : {})
   };
 
+  const jobs: NotificationJob[] = [];
   for (const admin of admins) {
     const channels = new Set(admin.orderNotificationChannels);
     if (channels.has('EMAIL') && admin.email?.trim()) {
-      await enqueueOutboxOrQueue(prisma, 'notifications', 'send-email', {
-        to: admin.email,
-        template,
-        data: payload
-      }, notificationsQueue, `admin-new-order-email-${order.id}-${admin.id}`);
+      jobs.push({
+        name: 'send-email',
+        payload: { to: admin.email, template, data: payload },
+        jobId: `admin-new-order-email-${order.id}-${admin.id}`
+      });
     }
     if (channels.has('WHATSAPP') && admin.phone?.trim()) {
-      await enqueueOutboxOrQueue(prisma, 'notifications', 'send-whatsapp', {
-        phone: admin.phone,
-        template,
-        data: payload
-      }, notificationsQueue, `admin-new-order-whatsapp-${order.id}-${admin.id}`);
+      jobs.push({
+        name: 'send-whatsapp',
+        payload: { phone: admin.phone, template, data: payload },
+        jobId: `admin-new-order-whatsapp-${order.id}-${admin.id}`
+      });
     }
     if (channels.has('SMS') && admin.phone?.trim()) {
-      await enqueueOutboxOrQueue(prisma, 'notifications', 'send-sms', {
-        phone: admin.phone,
-        template,
-        data: payload
-      }, notificationsQueue, `admin-new-order-sms-${order.id}-${admin.id}`);
+      jobs.push({
+        name: 'send-sms',
+        payload: { phone: admin.phone, template, data: payload },
+        jobId: `admin-new-order-sms-${order.id}-${admin.id}`
+      });
     }
   }
+  return jobs;
 }
 
 async function updateOrderStatusWithCasCompat(
@@ -334,6 +388,7 @@ export function createOrderProcessingWorker(
   const PrismaClientCtor = deps?.PrismaClient ?? RealPrismaClient;
   const WorkerCtor = deps?.Worker ?? Worker;
   const alertFn = deps?.sendTechnicalFailureAlert ?? sendTechnicalFailureAlert;
+  const cacheRedis = deps?.redis ?? null;
   const prisma = deps?.prisma ?? new PrismaClientCtor();
   const notificationsQueue = notificationsQueueArg ?? new Queue('notifications', { connection });
   const orderProcessingQueue = orderProcessingQueueArg ?? new Queue('order-processing', { connection });
@@ -345,19 +400,40 @@ export function createOrderProcessingWorker(
     'order-processing',
     async (job) => {
       if (job.name === 'generate-credit-note') {
-        const creditNoteData = job.data as GenerateCreditNoteJobData;
-        await generateCreditNoteForOrder(prisma, creditNoteData, invoiceStorageAdapter);
+        // The job id identifies the refund for jobs queued before the payload carried refundKey.
+        await generateCreditNoteForOrder(
+          prisma,
+          { ...(job.id ? { refundKey: job.id } : {}), ...(job.data as CreditNoteRefund) },
+          invoiceStorageAdapter
+        );
         return;
       }
 
       if (job.name === ORPHAN_CAPTURE_CHECK_JOB) {
-        await handleOrphanCaptureCheck(prisma, job.data as OrphanCaptureCheckJobData, refundsQueue);
+        await handleOrphanCaptureCheck(prisma, job.data as OrphanCaptureCheckJobData, refundsQueue, alertFn);
         return;
       }
 
       if (job.name === 'generate-invoice') {
         const invoiceData = job.data as GenerateInvoiceJobData;
-        await generateInvoiceForOrder(prisma, invoiceData.orderId, invoiceStorageAdapter);
+        const outcome = await generateInvoiceForOrder(prisma, invoiceData.orderId, invoiceStorageAdapter, {
+          orderEdited: invoiceData.orderEdited === true
+        });
+        if (outcome === 'OUT_OF_DATE') {
+          await alertFn({
+            prisma,
+            template: 'InvoiceOutOfDate',
+            channel: 'UNKNOWN',
+            recipient: invoiceData.orderId,
+            errorMessage:
+              'The items of this order were changed, but it was dispatched before its invoice could be replaced. The invoice still shows the old items. Ask your accountant whether a credit note or a debit note is needed.',
+            failureStage: 'CORE_LOGIC',
+            domain: 'orders',
+            component: 'invoice-replacement',
+            queueName: 'order-processing',
+            jobName: job.name
+          });
+        }
         return;
       }
 
@@ -373,7 +449,9 @@ export function createOrderProcessingWorker(
           notificationsQueue,
           orderProcessingQueue,
           analyticsQueue,
-          refundsQueue
+          refundsQueue,
+          alertFn,
+          cacheRedis
         );
         return;
       }
@@ -405,6 +483,7 @@ export function createOrderProcessingWorker(
           orderProcessingQueue,
           `process-order-update:confirmed:${resolvedOrderId}`
         );
+        await verifyCapturedAmount(prisma, data, alertFn);
         return;
       }
 
@@ -443,6 +522,7 @@ export function createOrderProcessingWorker(
           orderProcessingQueue,
           `process-order-update:confirmed:${resolvedOrderId}`
         );
+        await verifyCapturedAmount(prisma, data, alertFn);
         return;
       }
 
@@ -453,6 +533,14 @@ export function createOrderProcessingWorker(
         const payment = await tx.payment.findFirst({
           where: { providerOrderId: data.providerOrderId }
         });
+        const isRefundEvent = normalizedEvent.startsWith('refund.');
+        // One Razorpay order can hold two captures, so the order id alone does not say WHICH
+        // payment was refunded. A refund of the extra one must not refund the good order.
+        const isOtherPayment = payment?.providerPaymentId && payment.providerPaymentId !== data.providerPaymentId;
+        if (isRefundEvent && (!payment || isOtherPayment)) {
+          await recordRefundOfOtherPayment(tx, payment, data, normalizedEvent);
+          return;
+        }
         if (!payment) {
           return;
         }
@@ -465,7 +553,6 @@ export function createOrderProcessingWorker(
         // with pay_A and then succeed with pay_B on the same order_id, and a late
         // pay_A payment.failed must never overwrite the captured pay_B (that hid the
         // capture from cancel/refund and pointed refunds at the wrong payment).
-        const isRefundEvent = normalizedEvent.startsWith('refund.');
         const moneyCaptured =
           payment.status === PAYMENT_STATUS.CAPTURED ||
           payment.status === PAYMENT_STATUS.PARTIALLY_REFUNDED ||
@@ -474,6 +561,8 @@ export function createOrderProcessingWorker(
           return;
         }
 
+        // Before any write: every other path takes the order first and its payment second.
+        await lockOrderRow(tx, payment.orderId);
         const order = await tx.order.findUnique({
           where: { id: payment.orderId },
           include: {
@@ -498,10 +587,18 @@ export function createOrderProcessingWorker(
           if (releasedAmount <= 0) {
             return;
           }
-          await tx.payment.update({
+          // Same rule as refund.processed: release by decrement, never by an
+          // absolute value computed from the pre-read, then floor at zero.
+          const releasedPayment = await tx.payment.update({
             where: { id: payment.id },
-            data: { refundPendingAmountPaise: Math.max(pendingRefundAmount - releasedAmount, 0) }
+            data: { refundPendingAmountPaise: { decrement: releasedAmount } }
           });
+          if (releasedPayment.refundPendingAmountPaise < 0) {
+            await tx.payment.update({
+              where: { id: payment.id },
+              data: { refundPendingAmountPaise: 0 }
+            });
+          }
           await tx.orderStatusHistory.create({
             data: {
               orderId: order.id,
@@ -515,7 +612,11 @@ export function createOrderProcessingWorker(
             orderId: order.id,
             reason: 'Retry after the provider failed a refund',
             refundAmountPaise: releasedAmount,
-            initiatedBy: 'PAYMENT_WEBHOOK'
+            initiatedBy: 'PAYMENT_WEBHOOK',
+            // A cancelled order owes its whole balance; any other order only what was recorded.
+            ...(payment.refundOwedPaise > 0 && order.status !== ORDER_STATUS.CANCELLED
+              ? { recordedOwed: true }
+              : {})
           };
           const retryJobId = `initiate-razorpay-refund-${order.id}-provider-failed-${data.providerRefundId ?? Date.now()}`;
           const outboxDelegate = (tx as unknown as { outboxMessage?: Prisma.TransactionClient['outboxMessage'] }).outboxMessage;
@@ -558,19 +659,57 @@ export function createOrderProcessingWorker(
             return;
           }
 
-          const nextRefundedAmount = Math.min(payment.refundedAmountPaise + processedRefundAmount, payment.amount);
-          const isFullyRefunded = nextRefundedAmount >= payment.amount;
-
-          await tx.payment.update({
+          // The accounting is done BY THE DATABASE (increment/decrement), never
+          // written as an absolute value computed from the pre-read: two
+          // refund.processed events for distinct provider refund ids can run
+          // concurrently, and absolute writes made each of them overwrite the
+          // other (two 500-paise refunds left refundedAmountPaise at 500).
+          const releasedPending = Math.min(processedRefundAmount, Math.max(pendingRefundAmount, 0));
+          // The money has moved, so a recorded debt shrinks by it, whoever started the refund
+          // (this platform or the Razorpay Dashboard).
+          const settledOwed = payment.refundOwedPaise > 0 ? Math.min(processedRefundAmount, payment.refundOwedPaise) : 0;
+          const updatedPayment = await tx.payment.update({
             where: { id: payment.id },
             data: {
               providerPaymentId: data.providerPaymentId,
-              status: isFullyRefunded ? PAYMENT_STATUS.REFUNDED : PAYMENT_STATUS.PARTIALLY_REFUNDED,
               webhookPayload: resolveWebhookPayload(data),
-              refundedAmountPaise: nextRefundedAmount,
-              refundPendingAmountPaise: Math.max(pendingRefundAmount - processedRefundAmount, 0)
+              refundedAmountPaise: { increment: processedRefundAmount },
+              ...(releasedPending > 0
+                ? { refundPendingAmountPaise: { decrement: releasedPending } }
+                : {}),
+              ...(settledOwed > 0 ? { refundOwedPaise: { decrement: settledOwed } } : {})
             }
           });
+
+          // Derive the status transition from what the database now holds, not
+          // from the pre-read totals.
+          const nextRefundedAmount = updatedPayment.refundedAmountPaise;
+          const isFullyRefunded = nextRefundedAmount >= updatedPayment.amount;
+          const nextRefundStatus = isFullyRefunded
+            ? PAYMENT_STATUS.REFUNDED
+            : PAYMENT_STATUS.PARTIALLY_REFUNDED;
+          // Clamp (rather than refuse) a negative reservation: refundedAmountPaise
+          // is the authoritative record of money returned, while
+          // refundPendingAmountPaise is only an in-flight reservation ledger. A
+          // concurrent release can legitimately drive it below zero, and a
+          // negative value makes refundOwedWhere over-report money as owed —
+          // which is exactly what triggers a second payout. Floor it at zero.
+          const clampedPending = Math.max(updatedPayment.refundPendingAmountPaise, 0);
+          if (
+            updatedPayment.status !== nextRefundStatus ||
+            clampedPending !== updatedPayment.refundPendingAmountPaise
+          ) {
+            await tx.payment.update({
+              where: { id: payment.id },
+              data: {
+                status: nextRefundStatus,
+                refundPendingAmountPaise: clampedPending
+              }
+            });
+          }
+          if (settledOwed > 0 && updatedPayment.refundOwedPaise <= 0) {
+            await tx.payment.update({ where: { id: payment.id }, data: { refundOwedSince: null } });
+          }
 
           if (isFullyRefunded && order.status !== ORDER_STATUS.REFUNDED && canTransitionOrder(order.status, ORDER_STATUS.REFUNDED)) {
             const refunded = await updateOrderStatusWithCasCompat(tx, {
@@ -587,6 +726,12 @@ export function createOrderProcessingWorker(
                   triggeredBy: 'PAYMENT_WEBHOOK',
                   note: `Refund processed (${processedRefundAmount} paise)`
                 }
+              });
+              await restockOnFullRefund(tx, {
+                orderId: order.id,
+                priorStatus: order.status,
+                actor: { type: 'SYSTEM', label: 'order-processing-worker' },
+                reason: `Restocked after order ${order.id} was refunded in full before it was shipped`
               });
               await releaseCouponUsageForOrder(tx, order.id);
             }
@@ -606,9 +751,11 @@ export function createOrderProcessingWorker(
           // an amount key collapsed two equal partial refunds into a single document.
           const creditNotePayload = {
             orderId: order.id,
+            refundKey: `${order.id}-${processedRefundAmount}-${nextRefundedAmount}`,
             reason: `Refund processed (${processedRefundAmount} paise)`,
             refundAmountPaise: processedRefundAmount,
-            ...(data.providerRefundId ? { providerRefundId: data.providerRefundId } : {})
+            ...(data.providerRefundId ? { providerRefundId: data.providerRefundId } : {}),
+            ...(data.returnRequestId ? { returnRequestId: data.returnRequestId } : {})
           };
           const creditNoteJobId = `generate-credit-note-${order.id}-${data.providerRefundId ?? `${processedRefundAmount}-${nextRefundedAmount}`}`;
           const outboxDelegate = (tx as unknown as { outboxMessage?: Prisma.TransactionClient['outboxMessage'] }).outboxMessage;
@@ -740,30 +887,105 @@ async function resolveOrderIdFromWebhookData(
   return payment?.orderId ?? null;
 }
 
+/**
+ * A refund of a capture that is not the one this order was paid with: the extra payment of a
+ * double charge, or a capture no order has. The order, its coupon, its debt and its credit
+ * notes stay as they are. The refund is noted on the order, and the capture issue is closed
+ * once the whole of that payment went back.
+ */
+async function recordRefundOfOtherPayment(
+  tx: Prisma.TransactionClient,
+  payment: { orderId: string; providerPaymentId: string | null } | null,
+  data: PaymentWebhookJobData,
+  normalizedEvent: string
+): Promise<void> {
+  const processed = normalizedEvent === 'refund.processed';
+  if (payment && (processed || normalizedEvent === 'refund.failed')) {
+    const order = await tx.order.findUnique({ where: { id: payment.orderId }, select: { status: true } });
+    if (order) {
+      await tx.orderStatusHistory.create({
+        data: {
+          orderId: payment.orderId,
+          fromStatus: order.status,
+          toStatus: order.status,
+          triggeredBy: 'PAYMENT_WEBHOOK',
+          note:
+            `${REFUND_NOTE.duplicatePayment} ${processed ? 'processed' : 'failed at provider'}` +
+            `${data.refundAmountPaise !== undefined ? ` (${data.refundAmountPaise} paise)` : ''} — payment ${data.providerPaymentId}` +
+            `${data.providerRefundId ? `, ref ${data.providerRefundId}` : ''}. ` +
+            `This order is paid by ${payment.providerPaymentId ?? 'another payment'}, which was not refunded.`
+        }
+      });
+    }
+  }
+  if (processed && data.paymentFullyRefunded) {
+    await resolveRefundedCaptureIssues(tx, data.providerPaymentId);
+  }
+}
+
+/** Has an earlier run already done the side effects of this born-confirmed order? */
+async function sideEffectsAlreadyRan(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+  triggeredBy: string
+): Promise<boolean> {
+  const marker = await tx.orderStatusHistory.findFirst({
+    where: { orderId, triggeredBy },
+    select: { id: true }
+  });
+  return Boolean(marker);
+}
+
+/**
+ * The stock count cannot cover the order. Nothing to do if the recovery cancelled it, or
+ * anyone else did; an order that has left the store is kept and reported to a person.
+ */
+async function reportShortageIfOrderWasKept(
+  prisma: RealPrismaClient,
+  data: ProcessOrderUpdateJobData,
+  alertFn: typeof sendTechnicalFailureAlert,
+  reason: string
+): Promise<void> {
+  const order = await prisma.order.findUnique({
+    where: { id: data.orderId },
+    select: { id: true, orderNumber: true, status: true }
+  });
+  if (!order || !LEFT_THE_STORE_STATUSES.has(order.status)) {
+    return;
+  }
+  await reportSoldStockShortage({
+    prisma,
+    alert: alertFn,
+    orderId: order.id,
+    orderNumber: order.orderNumber,
+    orderStatus: order.status,
+    reason
+  });
+}
+
 async function handleProcessOrderUpdate(
   prisma: RealPrismaClient,
   data: ProcessOrderUpdateJobData,
   notificationsQueue: NotificationsQueue,
   orderProcessingQueue: OrderProcessingQueue,
   analyticsQueue: AnalyticsQueue,
-  refundsQueue: RefundsQueue
+  refundsQueue: RefundsQueue,
+  alertFn: typeof sendTechnicalFailureAlert,
+  cacheRedis: Redis | null = null
 ): Promise<void> {
   if (data.toStatus !== ORDER_STATUS.CONFIRMED) {
     // Future: handle additional target statuses (PROCESSING, CANCELLED, etc.)
     return;
   }
 
-  let orderForSideEffects:
-    | {
-        id: string;
-        orderNumber: string;
-        userId: string;
-        user: { email: string | null; phone: string | null };
-      }
-    | undefined;
+  let orderForSideEffects: { id: string } | undefined;
+  let adminNotifyError: Error | undefined;
 
   try {
     await prisma.$transaction(async (tx) => {
+      // Before reading anything: a concurrent copy of this job must see our marker row, and
+      // a concurrent cancel must either see it (and restock) or be seen here (and stop us).
+      await lockOrderRow(tx, data.orderId);
       const order = await tx.order.findUnique({
         where: { id: data.orderId },
         select: {
@@ -771,6 +993,7 @@ async function handleProcessOrderUpdate(
           orderNumber: true,
           userId: true,
           status: true,
+          deliveryEnabled: true,
           discountAmount: true,
           coupons: {
             select: {
@@ -799,15 +1022,17 @@ async function handleProcessOrderUpdate(
         return;
       }
 
-      const isCodSideEffectsJob =
-        data.triggeredBy === 'COD_ORDER_CREATED' &&
-        order.status === ORDER_STATUS.CONFIRMED;
+      // An admin (or the courier) can move an order on before this job runs: the queue lags,
+      // or the workers restart. The sale still has to be recorded, so any live status after
+      // CONFIRMED counts. The status itself is never touched here.
+      const hasLeftTheStore = LEFT_THE_STORE_STATUSES.has(order.status);
+      const isLiveOrder = NOT_YET_SHIPPED_STATUSES.has(order.status) || hasLeftTheStore;
 
-      // New PREPAID flow (confirmPrepaid): order is already CONFIRMED with coupon finalized.
+      const isCodSideEffectsJob = data.triggeredBy === 'COD_ORDER_CREATED' && isLiveOrder;
+
+      // New PREPAID flow (confirmPrepaid): order was born CONFIRMED with coupon finalized.
       // Skip DB transitions — only run inventory deduction, emails, and invoice.
-      const isPrepaidConfirmedSideEffectsJob =
-        data.triggeredBy === 'PREPAID_CONFIRMED' &&
-        order.status === ORDER_STATUS.CONFIRMED;
+      const isPrepaidConfirmedSideEffectsJob = data.triggeredBy === 'PREPAID_CONFIRMED' && isLiveOrder;
 
       // Old PREPAID flow (webhook-driven): order is awaiting payment or recovering.
       const isPrepaidConfirmationTarget =
@@ -820,27 +1045,9 @@ async function handleProcessOrderUpdate(
         return;
       }
 
-      if (isCodSideEffectsJob) {
-        const alreadyProcessed = await tx.orderStatusHistory.findFirst({
-          where: {
-            orderId: order.id,
-            triggeredBy: 'COD_ORDER_CREATED'
-          },
-          select: { id: true }
-        });
-        if (alreadyProcessed) {
-          return;
-        }
-      } else if (isPrepaidConfirmedSideEffectsJob) {
+      if (isCodSideEffectsJob || isPrepaidConfirmedSideEffectsJob) {
         // Idempotency: only run side effects once — check if inventory has already been deducted.
-        const alreadyProcessed = await tx.orderStatusHistory.findFirst({
-          where: {
-            orderId: order.id,
-            triggeredBy: 'PREPAID_CONFIRMED'
-          },
-          select: { id: true }
-        });
-        if (alreadyProcessed) {
+        if (await sideEffectsAlreadyRan(tx, order.id, data.triggeredBy)) {
           return;
         }
       } else {
@@ -861,29 +1068,39 @@ async function handleProcessOrderUpdate(
         }
       }
 
-      // Deduct inventory for each line item.
-      for (const item of order.items) {
-        const updated = await tx.inventory.updateMany({
-          where: {
-            variantId: item.variantId,
-            quantity: {
-              gte: item.quantity
-            }
-          },
-          data: {
-            quantity: {
-              decrement: item.quantity
-            }
-          }
-        });
+      // Deduct inventory for each line item, through the movement ledger so the sale is
+      // auditable. The guard semantics are unchanged: a short shelf raises
+      // INSUFFICIENT_STOCK, which the catch below turns into the auto-cancel/refund
+      // recovery. The helper throws BEFORE inserting its ledger row, so the aborted
+      // transaction leaves no partial movement behind.
+      const saleMovements: StockMovementInput[] = order.items.map((item) => ({
+        variantId: item.variantId,
+        delta: -item.quantity,
+        type: 'SALE',
+        idempotencyKey: buildStockIdempotencyKey('sale', order.id, item.variantId),
+        reason: `Sold on order ${order.orderNumber}`,
+        actor: { type: 'SYSTEM' },
+        orderId: order.id
+      }));
 
-        if (updated.count === 0) {
+      try {
+        await applyStockMovements(tx, saleMovements);
+      } catch (stockError) {
+        if (stockError instanceof InsufficientStockError) {
           throw new AppError(
             ERROR_CODES.INSUFFICIENT_STOCK,
-            `Insufficient stock while confirming payment for variant ${item.variantId}`,
+            `Insufficient stock while confirming payment for variant ${stockError.variantId}`,
             422
           );
         }
+        if (stockError instanceof MissingInventoryRowError) {
+          throw new AppError(
+            ERROR_CODES.INSUFFICIENT_STOCK,
+            `Insufficient stock while confirming payment for variant ${stockError.variantId}`,
+            422
+          );
+        }
+        throw stockError;
       }
 
       await releaseReservationsForOrder(tx, order.id);
@@ -903,15 +1120,20 @@ async function handleProcessOrderUpdate(
         }
       }
 
+      // For a born-confirmed order this row is an event, not a status change: both sides
+      // carry the status the order has now.
+      const isSideEffectsJob = isCodSideEffectsJob || isPrepaidConfirmedSideEffectsJob;
+      const note = data.note ?? 'process-order-update';
       await tx.orderStatusHistory.create({
         data: {
           orderId: order.id,
-          fromStatus: (isCodSideEffectsJob || isPrepaidConfirmedSideEffectsJob)
-            ? ORDER_STATUS.CONFIRMED
-            : order.status,
-          toStatus: ORDER_STATUS.CONFIRMED,
+          fromStatus: order.status,
+          toStatus: isSideEffectsJob ? order.status : ORDER_STATUS.CONFIRMED,
           triggeredBy: data.triggeredBy,
-          note: data.note ?? 'process-order-update'
+          note:
+            isSideEffectsJob && order.status !== ORDER_STATUS.CONFIRMED
+              ? `${note} (stock recorded after the order had moved to ${order.status})`
+              : note
         }
       });
 
@@ -923,18 +1145,61 @@ async function handleProcessOrderUpdate(
           userId: order.userId,
           discountAmount: order.discountAmount ?? 0,
           coupons: order.coupons
-        });
+        },
+        // Too late to take the discount back once the goods are gone.
+        { onLimitExceeded: hasLeftTheStore ? 'report' : 'throw' });
       }
 
-      orderForSideEffects = {
-        id: order.id,
-        orderNumber: order.orderNumber,
-        userId: order.userId,
-        user: {
+      // Queued in this transaction, next to the marker row: either the sale and all of these
+      // exist, or none do and the retry starts over. Queued after the commit, a crash lost
+      // them for good, because the marker said the work was done.
+      if (order.user.email || order.user.phone) {
+        await enqueueOutboxOrQueue(tx, 'notifications', 'send-primary', {
           email: order.user.email,
-          phone: order.user.phone
-        }
-      };
+          phone: order.user.phone,
+          template: 'OrderConfirmed',
+          data: {
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            providerOrderId: data.providerOrderId ?? '',
+            // Selects the wording that promises no dispatch or tracking.
+            ...(orderHasDelivery(order) ? {} : { deliveryEnabled: false })
+          }
+        }, notificationsQueue, `notifications-primary-${order.id}-OrderConfirmed`);
+      }
+
+      // Per-admin opt-in "new order" alerts: every ADMIN who enabled
+      // orderNotificationsEnabled gets an AdminNewOrder notification on each of
+      // their selected channels. Best-effort — an alert that cannot be built never
+      // blocks the sale (it is reported after the commit).
+      let adminJobs: NotificationJob[] = [];
+      try {
+        adminJobs = await buildAdminNewOrderJobs(tx, order.id);
+      } catch (buildError) {
+        adminNotifyError = buildError instanceof Error ? buildError : new Error('Unknown admin notify error');
+      }
+      for (const job of adminJobs) {
+        await enqueueOutboxOrQueue(tx, 'notifications', job.name, job.payload, notificationsQueue, job.jobId);
+      }
+
+      // Always enqueued (2026-08-10): every confirmed order gets a document. The GST flag
+      // only decides whether it renders as a TAX INVOICE or a plain INVOICE.
+      await enqueueOutboxOrQueue(tx, 'orderProcessing', 'generate-invoice', {
+        orderId: order.id
+      }, orderProcessingQueue, `generate-invoice-${order.id}`);
+
+      await enqueueOutboxOrQueue(tx, 'analytics', 'record-event', {
+        eventType: ANALYTICS_EVENT_TYPE.PURCHASE,
+        sessionId: `order-${order.id}`,
+        ...(order.userId ? { userId: order.userId } : {}),
+        payload: {
+          orderId: order.id,
+          providerOrderId: data.providerOrderId ?? ''
+        },
+        occurredAt: new Date().toISOString()
+      }, analyticsQueue, `analytics-${ANALYTICS_EVENT_TYPE.PURCHASE}-order-${order.id}`);
+
+      orderForSideEffects = { id: order.id };
     });
   } catch (error) {
       if (error instanceof AppError && error.code === ERROR_CODES.INSUFFICIENT_STOCK) {
@@ -949,9 +1214,12 @@ async function handleProcessOrderUpdate(
         }, {
           // New PREPAID flow: the order was born CONFIRMED (payment already CAPTURED),
           // so recovery must cancel from CONFIRMED — otherwise the paid order is stranded.
-          allowConfirmed: data.triggeredBy === 'PREPAID_CONFIRMED',
+          bornConfirmed: data.triggeredBy === 'PREPAID_CONFIRMED',
           notificationsQueue
         });
+      }
+      if (BORN_CONFIRMED_TRIGGERS.has(data.triggeredBy)) {
+        await reportShortageIfOrderWasKept(prisma, data, alertFn, error.message);
       }
       return;
     }
@@ -965,7 +1233,7 @@ async function handleProcessOrderUpdate(
           cancelReason: 'Auto-cancelled due to coupon usage limit reached after payment capture',
           refundReason: 'Auto-refund due to coupon usage limit reached after payment capture'
         }, {
-          allowConfirmed: data.triggeredBy === 'PREPAID_CONFIRMED',
+          bornConfirmed: data.triggeredBy === 'PREPAID_CONFIRMED',
           notificationsQueue
         });
       }
@@ -977,35 +1245,29 @@ async function handleProcessOrderUpdate(
   if (!orderForSideEffects) {
     return;
   }
-  const sideEffectsTarget = orderForSideEffects;
 
-  if (sideEffectsTarget.user.email || sideEffectsTarget.user.phone) {
-    await enqueueOutboxOrQueue(prisma, 'notifications', 'send-primary', {
-      email: sideEffectsTarget.user.email,
-      phone: sideEffectsTarget.user.phone,
-      template: 'OrderConfirmed',
-      data: {
-        orderId: sideEffectsTarget.id,
-        orderNumber: sideEffectsTarget.orderNumber,
-        providerOrderId: data.providerOrderId ?? ''
-      }
-    }, notificationsQueue, `notifications-primary-${sideEffectsTarget.id}-OrderConfirmed`);
+  // The sale committed, so the cached storefront product list is now stale (it carries
+  // stock state). Invalidated AFTER the commit — never inside the transaction, where a
+  // rollback would leave the cache dropped for a sale that never happened. Best effort:
+  // a cache miss is cheaper than failing a confirmed order.
+  if (cacheRedis) {
+    try {
+      await invalidateProductsListCache(cacheRedis);
+    } catch (cacheError) {
+      workerLog.warn(
+        { err: cacheError, orderId: orderForSideEffects.id },
+        'Failed to invalidate products-list cache after inventory deduction'
+      );
+    }
   }
 
-  // Per-admin opt-in "new order" alerts: every ADMIN who enabled
-  // orderNotificationsEnabled gets an AdminNewOrder notification on each of
-  // their selected channels. Best-effort — a failure here never blocks the
-  // customer-facing side effects.
-  try {
-    await enqueueAdminNewOrderNotifications(prisma, notificationsQueue, sideEffectsTarget.id);
-  } catch (adminNotifyError) {
+  if (adminNotifyError) {
     await sendTechnicalFailureAlert({
       prisma,
       template: 'AdminNewOrder',
       channel: 'UNKNOWN',
-      recipient: sideEffectsTarget.id,
-      errorMessage:
-        adminNotifyError instanceof Error ? adminNotifyError.message : 'Unknown admin notify error',
+      recipient: orderForSideEffects.id,
+      errorMessage: adminNotifyError.message,
       failureStage: 'QUEUE_ENQUEUE',
       domain: 'orders',
       component: 'admin-new-order-notifications',
@@ -1013,29 +1275,59 @@ async function handleProcessOrderUpdate(
       jobName: 'admin-new-order'
     });
   }
+}
 
-  // Always enqueued (2026-08-10): every confirmed order gets a document. The GST flag
-  // only decides whether it renders as a TAX INVOICE or a plain INVOICE.
-  await enqueueOutboxOrQueue(prisma, 'orderProcessing', 'generate-invoice', {
-    orderId: sideEffectsTarget.id
-  }, orderProcessingQueue, `generate-invoice-${sideEffectsTarget.id}`);
-
-  await enqueueOutboxOrQueue(prisma, 'analytics', 'record-event', {
-    eventType: ANALYTICS_EVENT_TYPE.PURCHASE,
-    sessionId: `order-${sideEffectsTarget.id}`,
-    ...(sideEffectsTarget.userId ? { userId: sideEffectsTarget.userId } : {}),
-    payload: {
-      orderId: sideEffectsTarget.id,
-      providerOrderId: data.providerOrderId ?? ''
-    },
-    occurredAt: new Date().toISOString()
-  }, analyticsQueue, `analytics-${ANALYTICS_EVENT_TYPE.PURCHASE}-order-${sideEffectsTarget.id}`);
+/**
+ * Compare what the gateway captured with what the order was sold for. Never throws: the
+ * order must be processed either way, and the 30-minute capture reconciliation repeats
+ * the comparison for every recent payment.
+ */
+async function verifyCapturedAmount(
+  prisma: RealPrismaClient,
+  data: { providerOrderId: string; providerPaymentId: string } & CapturedAmountJobData,
+  alertFn: typeof sendTechnicalFailureAlert
+): Promise<void> {
+  if (data.capturedAmountPaise === undefined) {
+    return;
+  }
+  try {
+    const payment = await prisma.payment.findFirst({
+      where: { providerOrderId: data.providerOrderId },
+      select: { orderId: true, amount: true, currency: true, order: { select: { total: true } } }
+    });
+    if (!payment) {
+      return;
+    }
+    await checkCapturedAmount({
+      prisma,
+      alert: alertFn,
+      providerPaymentId: data.providerPaymentId,
+      providerOrderId: data.providerOrderId,
+      captured: {
+        amountPaise: data.capturedAmountPaise,
+        currency: data.capturedCurrency ?? payment.currency,
+        feePaise: data.capturedFeePaise ?? null
+      },
+      recorded: {
+        orderId: payment.orderId,
+        paymentAmountPaise: payment.amount,
+        orderTotalPaise: payment.order.total,
+        currency: payment.currency
+      }
+    });
+  } catch (error) {
+    workerLog.warn(
+      { err: error, providerPaymentId: data.providerPaymentId },
+      'Captured amount check failed; the scheduled capture reconciliation repeats it'
+    );
+  }
 }
 
 async function handleOrphanCaptureCheck(
   prisma: RealPrismaClient,
   data: OrphanCaptureCheckJobData,
-  refundsQueue: RefundsQueue
+  refundsQueue: RefundsQueue,
+  alertFn: typeof sendTechnicalFailureAlert
 ): Promise<void> {
   const payment = await prisma.payment.findFirst({
     where: {
@@ -1045,6 +1337,7 @@ async function handleOrphanCaptureCheck(
   });
   if (payment) {
     // confirm-prepaid (or the old flow) recorded it in the meantime — nothing is orphaned.
+    await verifyCapturedAmount(prisma, data, alertFn);
     return;
   }
 
@@ -1067,7 +1360,8 @@ async function handleCodSideEffectsFailure(
   notificationsQueue: NotificationsQueue,
   reason: { cancelReason: string }
 ): Promise<void> {
-  const notifyTarget = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+  await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+    await lockOrderRow(tx, data.orderId);
     const order = await tx.order.findUnique({
       where: { id: data.orderId },
       select: {
@@ -1081,21 +1375,27 @@ async function handleCodSideEffectsFailure(
         }
       }
     });
-    if (!order || order.status !== ORDER_STATUS.CONFIRMED) {
-      return null;
+    // Not ours to cancel once it has shipped, was cancelled, or another copy of the job
+    // succeeded after this one failed.
+    if (
+      !order ||
+      !NOT_YET_SHIPPED_STATUSES.has(order.status) ||
+      (await sideEffectsAlreadyRan(tx, order.id, data.triggeredBy))
+    ) {
+      return;
     }
 
     const cancelled = await tx.order.updateMany({
       where: {
         id: order.id,
-        status: ORDER_STATUS.CONFIRMED
+        status: order.status
       },
       data: {
         status: ORDER_STATUS.CANCELLED
       }
     });
     if (cancelled.count === 0) {
-      return null;
+      return;
     }
 
     await releaseReservationsForOrder(tx, order.id);
@@ -1103,34 +1403,28 @@ async function handleCodSideEffectsFailure(
     await tx.orderStatusHistory.create({
       data: {
         orderId: order.id,
-        fromStatus: ORDER_STATUS.CONFIRMED,
+        fromStatus: order.status,
         toStatus: ORDER_STATUS.CANCELLED,
         triggeredBy: 'SYSTEM',
         note: reason.cancelReason
       }
     });
-    return {
-      id: order.id,
-      email: order.user.email,
-      phone: order.user.phone
-    };
+    if (order.user.email || order.user.phone) {
+      await enqueueOutboxOrQueue(
+        tx,
+        'notifications',
+        'send-primary',
+        {
+          email: order.user.email,
+          phone: order.user.phone,
+          template: 'OrderCancelled',
+          data: { orderId: order.id }
+        },
+        notificationsQueue,
+        `notifications:primary:${order.id}:OrderCancelled:cod-failure`
+      );
+    }
   });
-
-  if (notifyTarget && (notifyTarget.email || notifyTarget.phone)) {
-    await enqueueOutboxOrQueue(
-      prisma,
-      'notifications',
-      'send-primary',
-      {
-        email: notifyTarget.email,
-        phone: notifyTarget.phone,
-        template: 'OrderCancelled',
-        data: { orderId: notifyTarget.id }
-      },
-      notificationsQueue,
-      `notifications:primary:${notifyTarget.id}:OrderCancelled:cod-failure`
-    );
-  }
 }
 
 async function handlePostCaptureRecovery(
@@ -1142,14 +1436,51 @@ async function handlePostCaptureRecovery(
     refundReason: string;
   },
   options: {
-    /** Also cancel from CONFIRMED (new-flow PREPAID orders are born CONFIRMED + CAPTURED). */
-    allowConfirmed?: boolean;
+    /** New-flow PREPAID order, born CONFIRMED + CAPTURED: cancel it until it has shipped. */
+    bornConfirmed?: boolean;
     notificationsQueue?: NotificationsQueue;
   } = {}
 ): Promise<void> {
-  const recovery = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+  // Queued with the cancellation: a CANCELLED order is never picked up again, so a crash
+  // between the two would have kept the customer's money.
+  const queueOutcome = async (
+    tx: Prisma.TransactionClient,
+    orderId: string,
+    notify: { email: string | null; phone: string | null } | null
+  ): Promise<void> => {
+    if (notify && options.notificationsQueue && (notify.email || notify.phone)) {
+      await enqueueOutboxOrQueue(
+        tx,
+        'notifications',
+        'send-primary',
+        {
+          email: notify.email,
+          phone: notify.phone,
+          template: 'OrderCancelled',
+          data: { orderId }
+        },
+        options.notificationsQueue,
+        `notifications:primary:${orderId}:OrderCancelled:post-capture-recovery`
+      );
+    }
+    await enqueueOutboxOrQueue(
+      tx,
+      'refunds',
+      'initiate-razorpay-refund',
+      {
+        orderId,
+        reason: reason.refundReason,
+        initiatedBy: 'SYSTEM',
+        sourceStatus: ORDER_STATUS.CANCELLED
+      },
+      refundsQueue,
+      `auto-refund:${data.providerPaymentId ?? data.orderId ?? 'unknown'}`
+    );
+  };
+
+  await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
     if (!data.providerOrderId && !data.orderId) {
-      return null;
+      return;
     }
     const payment = await tx.payment.findFirst({
       where: data.providerOrderId
@@ -1162,7 +1493,7 @@ async function handlePostCaptureRecovery(
       }
     });
     if (!payment) {
-      return null;
+      return;
     }
 
     const order = await tx.order.findUnique({
@@ -1174,34 +1505,43 @@ async function handlePostCaptureRecovery(
       }
     });
     if (!order) {
-      return null;
+      return;
     }
 
-    if (options.allowConfirmed && order.status === ORDER_STATUS.CONFIRMED) {
+    if (options.bornConfirmed) {
+      await lockOrderRow(tx, order.id);
+      const current = await tx.order.findUnique({ where: { id: order.id }, select: { status: true } });
+      // Not ours to cancel once it has shipped, was cancelled (whoever did that queued the
+      // refund), or another copy of the job succeeded after this one failed.
+      if (
+        !current ||
+        !NOT_YET_SHIPPED_STATUSES.has(current.status) ||
+        (await sideEffectsAlreadyRan(tx, order.id, 'PREPAID_CONFIRMED'))
+      ) {
+        return;
+      }
       // The deduction transaction rolled back, so no stock left the shelf and there is
       // nothing to restore. The coupon slot was finalized by confirmPrepaid — give it back.
       const cancelledConfirmed = await tx.order.updateMany({
-        where: { id: order.id, status: ORDER_STATUS.CONFIRMED },
+        where: { id: order.id, status: current.status },
         data: { status: ORDER_STATUS.CANCELLED }
       });
       if (cancelledConfirmed.count === 0) {
-        return null;
+        return;
       }
       await releaseReservationsForOrder(tx, order.id);
       await releaseCouponUsageForOrder(tx, order.id);
       await tx.orderStatusHistory.create({
         data: {
           orderId: order.id,
-          fromStatus: ORDER_STATUS.CONFIRMED,
+          fromStatus: current.status,
           toStatus: ORDER_STATUS.CANCELLED,
           triggeredBy: 'SYSTEM',
           note: reason.cancelReason
         }
       });
-      return {
-        orderId: order.id,
-        notify: { email: order.user?.email ?? null, phone: order.user?.phone ?? null }
-      };
+      await queueOutcome(tx, order.id, { email: order.user?.email ?? null, phone: order.user?.phone ?? null });
+      return;
     }
 
     if (payment.status !== PAYMENT_STATUS.CAPTURED) {
@@ -1226,7 +1566,7 @@ async function handlePostCaptureRecovery(
       }
     });
     if (cancelled.count === 0 && order.status !== ORDER_STATUS.CANCELLED) {
-      return null;
+      return;
     }
 
     if (cancelled.count > 0) {
@@ -1242,158 +1582,6 @@ async function handlePostCaptureRecovery(
       });
     }
 
-    return { orderId: order.id, notify: null };
-  });
-
-  if (!recovery) {
-    return;
-  }
-
-  if (recovery.notify && options.notificationsQueue && (recovery.notify.email || recovery.notify.phone)) {
-    await enqueueOutboxOrQueue(
-      prisma,
-      'notifications',
-      'send-primary',
-      {
-        email: recovery.notify.email,
-        phone: recovery.notify.phone,
-        template: 'OrderCancelled',
-        data: { orderId: recovery.orderId }
-      },
-      options.notificationsQueue,
-      `notifications:primary:${recovery.orderId}:OrderCancelled:post-capture-recovery`
-    );
-  }
-
-  await enqueueOutboxOrQueue(
-    prisma,
-    'refunds',
-    'initiate-razorpay-refund',
-    {
-      orderId: recovery.orderId,
-      reason: reason.refundReason,
-      initiatedBy: 'SYSTEM',
-      sourceStatus: ORDER_STATUS.CANCELLED
-    },
-    refundsQueue,
-    `auto-refund:${data.providerPaymentId ?? data.orderId ?? 'unknown'}`
-  );
-}
-
-/**
- * Credit-note serial. The first note keeps the historical `CN-<year>-<seq>` (the invoice
- * number minus its `INV-` prefix — `CN-INV-…` breached CGST Rule 53's 16-char serial
- * limit). Each further note on the same order gets its own suffix (`CN-2026-00042-2`), so a
- * second partial refund never reuses — or overwrites the stored PDF of — the first one.
- */
-export function buildCreditNoteNumber(invoiceNumber: string, sequence: number): string {
-  const base = `CN-${invoiceNumber.replace(/^INV-/, '')}`;
-  return sequence <= 1 ? base : `${base}-${sequence}`;
-}
-
-function parseCreditNoteAudit(note: string | null): { providerRefundId?: string } | null {
-  if (!note || !note.startsWith(CREDIT_NOTE_AUDIT_PREFIX)) {
-    return null;
-  }
-  try {
-    const parsed: unknown = JSON.parse(note.slice(CREDIT_NOTE_AUDIT_PREFIX.length));
-    if (parsed && typeof parsed === 'object') {
-      const refundId = (parsed as Record<string, unknown>)['providerRefundId'];
-      return typeof refundId === 'string' ? { providerRefundId: refundId } : {};
-    }
-  } catch {
-    // Malformed legacy audit row — still counts toward the sequence.
-  }
-  return {};
-}
-
-async function generateCreditNoteForOrder(
-  prisma: RealPrismaClient,
-  data: GenerateCreditNoteJobData,
-  invoiceStorageAdapter: InvoiceStorageAdapter
-): Promise<void> {
-  // Credit notes follow the invoice: not gated on the GST flag, since the underlying
-  // invoice always exists. GST columns follow SellerProfile.gstBillingEnabled.
-  const sellerProfile = await resolveSellerProfileOrThrow(prisma);
-  // Fetched OUTSIDE the transaction — a slow logo host must never hold a DB tx open.
-  const creditNoteLogo = await resolveInvoiceLogo(sellerProfile);
-
-  await prisma.$transaction(async (tx) => {
-    const originalInvoice = await tx.invoice.findUnique({
-      where: { orderId: data.orderId }
-    });
-    if (!originalInvoice) {
-      return;
-    }
-
-    const order = await tx.order.findUnique({
-      where: { id: data.orderId },
-      include: {
-        payment: true
-      }
-    });
-    if (!order) {
-      return;
-    }
-
-    const shippingAddress = (order.shippingAddress ?? {}) as ShippingAddress;
-
-    // Every credit note already issued for this order is recorded as a CREDIT_NOTE| audit row.
-    const priorCreditNotes = await tx.orderStatusHistory.findMany({
-      where: { orderId: order.id, note: { startsWith: CREDIT_NOTE_AUDIT_PREFIX } },
-      select: { note: true }
-    });
-    if (
-      data.providerRefundId &&
-      priorCreditNotes.some((row) => parseCreditNoteAudit(row.note)?.providerRefundId === data.providerRefundId)
-    ) {
-      // Redelivered job for a refund that already has its document.
-      return;
-    }
-
-    const creditNoteNumber = buildCreditNoteNumber(originalInvoice.invoiceNumber, priorCreditNotes.length + 1);
-    const content = await renderCreditNotePdfBuffer({
-      creditNoteNumber,
-      originalInvoiceNumber: originalInvoice.invoiceNumber,
-      orderNumber: order.orderNumber,
-      issuedAtIso: new Date().toISOString(),
-      reason: data.reason,
-      refundAmountPaise: data.refundAmountPaise ?? order.payment?.amount ?? order.total,
-      seller: {
-        legalName: sellerProfile.legalName,
-        gstin: sellerProfile.gstin,
-        fssai: sellerProfile.fssai
-      },
-      buyer: {
-        fullName: shippingAddress.fullName ?? 'Customer'
-      },
-      storeDisplayName: sellerProfile.storeName,
-      logo: creditNoteLogo
-    });
-
-    await invoiceStorageAdapter.uploadInvoicePdf({
-      orderId: order.id,
-      invoiceNumber: creditNoteNumber,
-      content
-    });
-
-    const auditPayload = JSON.stringify({
-      creditNoteNumber,
-      originalInvoiceNumber: originalInvoice.invoiceNumber,
-      reason: data.reason,
-      ...(data.providerRefundId ? { providerRefundId: data.providerRefundId } : {})
-    });
-
-    await tx.orderStatusHistory.create({
-      data: {
-        orderId: order.id,
-        fromStatus: order.status,
-        toStatus: order.status as OrderStatus,
-        triggeredBy: 'SYSTEM',
-        note: `${CREDIT_NOTE_AUDIT_PREFIX}${auditPayload}`
-      }
-    });
+    await queueOutcome(tx, order.id, null);
   });
 }
-
-

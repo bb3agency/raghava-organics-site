@@ -279,23 +279,34 @@ function SecurityNote(message: string): ReactElement {
 
 // ─── Customer-facing templates ────────────────────────────────────────────────
 
-export function OrderConfirmedEmail(orderId: string): ReactElement {
+/** `hasDelivery: false` = placed without delivery, so nothing about dispatch or tracking is promised. */
+export function OrderConfirmedEmail(
+  orderId: string,
+  options: { hasDelivery?: boolean } = {}
+): ReactElement {
+  const hasDelivery = options.hasDelivery !== false;
   return Wrapper(
     StatusBadge('Order Confirmed', B.successGreen, B.successBg),
     Heading('Your order is confirmed!'),
-    Body(`Great news! We've received your order and our team is getting it ready for dispatch. You'll receive another email when your items are on their way.`),
+    Body(
+      hasDelivery
+        ? `Great news! We've received your order and our team is getting it ready for dispatch. You'll receive another email when your items are on their way.`
+        : `Great news! We've received your order and your payment.`
+    ),
     InfoBox(
       el('table', { width: '100%', cellPadding: 0, cellSpacing: 0 },
         el('tbody', null,
           InfoRow('Order ID', orderId),
-          InfoRow('Status', 'Confirmed — preparing for dispatch'),
-          InfoRow('Next Step', 'You will be notified when your order ships')
+          InfoRow('Status', hasDelivery ? 'Confirmed — preparing for dispatch' : 'Confirmed — payment received'),
+          hasDelivery ? InfoRow('Next Step', 'You will be notified when your order ships') : null
         )
       ),
       B.successBg, B.successBorder
     ),
     el('p', { style: { fontSize: '13px', color: B.textMuted, margin: '24px 0 0', lineHeight: '1.6' } },
-      'Questions about your order? Reply to this email or visit your account dashboard to track progress.'
+      hasDelivery
+        ? 'Questions about your order? Reply to this email or visit your account dashboard to track progress.'
+        : 'Questions about your order? Reply to this email or view it in your account.'
     )
   );
 }
@@ -713,7 +724,7 @@ export function NotificationDeliveryFailureEmail(args: {
     el('p', {
       style: { fontSize: '13px', color: B.textMuted, margin: 0, lineHeight: '1.6' }
     }, isTerminal
-      ? 'This is a terminal failure. The job has been moved to the dead-letter queue. Review and retry via the Bull Board UI in the Ops Console.'
+      ? 'This is a terminal failure. The job has been moved to the dead-letter queue. Review and replay it in the Ops console, under Queues.'
       : 'This failure may self-resolve on retry. If it persists, check the Ops Console for job details and logs.'
     )
   );
@@ -822,6 +833,32 @@ export function AdminLocalOrderEmail(input: {
     ),
     el('p', { style: { fontSize: '13px', color: B.textMuted, margin: '24px 0 0', lineHeight: '1.6' } },
       'You are receiving this because you enabled new-order notifications in Admin → Settings → Notifications. You can opt out there at any time.'
+    )
+  );
+}
+
+/**
+ * Sent to the store contact when the courier reports something a person has to decide on
+ * (partial delivery, lost parcel, parcel returned). See common/shipping/shipment-review.ts.
+ */
+export function AdminShipmentReviewEmail(input: {
+  orderRef: string;
+  awb: string;
+  headline: string;
+  detail: string;
+}): ReactElement {
+  return Wrapper(
+    StatusBadge('Your decision needed', B.warningAmber, B.warningBg),
+    Heading(input.headline),
+    Body(input.detail),
+    InfoBox(
+      el('table', { width: '100%', cellPadding: 0, cellSpacing: 0 },
+        el('tbody', null,
+          InfoRow('Order ID', input.orderRef),
+          InfoRow('AWB', input.awb)
+        )
+      ),
+      B.warningBg, B.warningBorder
     )
   );
 }

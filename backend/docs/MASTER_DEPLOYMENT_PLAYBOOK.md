@@ -680,7 +680,7 @@ Use this section as the final release candidate sign-off artifact before deploym
 - Circuit breaker state is process-local per replica for payment/shipping unless explicitly redesigned for shared state.
 - Shipping webhook `noop` acceptance remains intentionally permissive for development-like simulation and is blocked by production-like startup guardrails.
 - `promtool`-based SLO tests may be skipped locally on dev machines; CI remains source of truth.
-- `contract:admin` gate requires a running seeded backend — cannot pass in offline/local environment; runs only in CI with provisioned environment. Requires `ADMIN_EMAIL` and `ADMIN_PASSWORD` set in `.env` matching a real seeded admin account. The script auto-reads the OTP from Redis when `NODE_ENV != production` (backend writes a `ci-plaintext` key); set `NODE_ENV=development` in `.env` for local runs. See `.env.example` CI/contract-check section.
+- `contract:admin` gate requires a running seeded backend — cannot pass in offline/local environment; runs only in CI with provisioned environment. Requires `ADMIN_EMAIL` and `ADMIN_PASSWORD` set in `.env` matching a real seeded admin account. The script auto-reads the OTP from Redis (backend writes a `ci-plaintext` key) only when `NODE_ENV` is explicitly `development` or `test`; set it in `.env` for local runs. See `.env.example` CI/contract-check section.
 
 #### Rollback strategy (backend)
 
@@ -1762,7 +1762,7 @@ if (!response.success) {
 ```jsonc
 // Request body
 { "amountPaise": 903900, "reason": "Customer request" }
-// Note: orders:refund is a HIGH RISK permission (Layer B, requiresApproval: true)
+// Note: orders:refund is a HIGH RISK permission (Layer B)
 ```
 
 #### `GET /api/v1/admin/orders/export` `[orders:export]`
@@ -1834,6 +1834,8 @@ if (!response.success) {
 ```jsonc
 // GET /api/v1/ops/queues             [ops:read]  — Bull Board UI
 // GET /api/v1/ops/queues/dlq/summary [ops:read]  — DLQ summary card
+// GET /api/v1/ops/queues/dlq/entries [ops:read]  — dead-letter jobs and whether each can be replayed
+// POST /api/v1/ops/queues/dlq/entries/:id/replay [ops:write] — run the original job once more
 ```
 
 ---
@@ -1995,6 +1997,7 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | `API_PREFIX` | No | `/api/v1` | Route prefix for all API endpoints. Default: `/api/v1`. |
 | `LOG_LEVEL` | No | `info` | Pino log level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`. |
 | `CART_RESERVATION_TTL_MINUTES` | No | `20` | How long a hot-SKU reservation holds stock. Default: `20`. |
+| `CART_RESERVATION_MAX_HOLD_MINUTES` | No | `120` | Ceiling on renewing one stock hold, counted from when it was first taken. Every cart touch renews the hold for another TTL until then. Default: `120`; values below the TTL are treated as the TTL. |
 | `LOAD_SHED_MODE` | No | `normal` | Load-shed override: `normal`, `reduced`, `emergency`. Redis override takes precedence. Default: `normal`. |
 | `ENABLE_VERBOSE_VALIDATION_ERRORS` | No | `false` | Verbose Ajv validation errors (dev only). **Must be `false` in production.** |
 
@@ -2027,7 +2030,6 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | Variable | Required | Example | Notes |
 |----------|----------|---------|-------|
 | `PAYMENT_PROVIDER` | No | `razorpay` | Default: `razorpay`. Supported: `razorpay`, `cod`, `noop` (dev only). Unrecognised values are rejected at startup. Use `cod` only for COD-only stores; normally leave as `razorpay` and enable COD via admin settings (`isCodEnabled`). |
-| `PAYMENT_PROVIDER_FAILOVER_ENABLED` | No | `false` | Enable failover to secondary provider. Default: `false`. |
 | `PAYMENT_CB_FAILURE_THRESHOLD` | No | `5` | Circuit breaker: failures before opening. Default: `5`. |
 | `PAYMENT_CB_COOLDOWN_MS` | No | `30000` | Circuit breaker: cooldown before retry. Default: `30000`. |
 | `RAZORPAY_KEY_ID` | When `PAYMENT_PROVIDER=razorpay` | `rzp_live_XXXXX` | **Use `rzp_test_*` for dev, `rzp_live_*` for production.** Not required when `PAYMENT_PROVIDER=cod`. |
@@ -2052,14 +2054,14 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | `DELHIVERY_PICKUP_PINCODE` | No | `522006` | Bootstrap default for shipping rate calc. Admin can override via settings API. |
 | `DELHIVERY_WEBHOOK_TOKEN` | **Prod** (when Delhivery active) | `webhook-token` | Token for webhook verification. |
 | `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR` | No | `13.234.0.0/16` | Comma-separated CIDRs. |
-| `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Reject webhooks with stale timestamps. Default: `300`. |
+| `DELHIVERY_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Reject events dated further in the future than this. Old events are accepted (couriers push late); duplicates are dropped by the webhook inbox. Default: `300`. |
 | `SHIPROCKET_EMAIL` | To activate Shiprocket | `api-user@domain.com` | Presence (with PASSWORD) activates Shiprocket. Dedicated API user email. |
 | `SHIPROCKET_PASSWORD` | To activate Shiprocket | `password` | Shiprocket API user password. |
 | `SHIPROCKET_BASE_URL` | No | `https://apiv2.shiprocket.in/v1/external` | API base URL. Has sensible default. |
 | `SHIPROCKET_PICKUP_PINCODE` | No | `522006` | Bootstrap default for shipping rate calc. Admin can override via settings API. |
 | `SHIPROCKET_WEBHOOK_TOKEN` | **Prod** (when Shiprocket active) | `webhook-token` | Token for webhook verification. |
 | `SHIPROCKET_WEBHOOK_ALLOWLIST_CIDR` | No | `—` | Comma-separated CIDRs. |
-| `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Reject webhooks with stale timestamps. Default: `300`. |
+| `SHIPROCKET_WEBHOOK_MAX_SKEW_SECONDS` | No | `300` | Not applied: Shiprocket events are only deduplicated by the webhook inbox. |
 | `SHIPPING_WEBHOOK_ALLOWLIST_CIDR` | No | `—` | Provider-agnostic alias for shipping webhook allowlist. Falls back to `DELHIVERY_WEBHOOK_ALLOWLIST_CIDR` for backward compatibility. |
 | `TRUSTED_PROXY_ALLOWLIST_CIDR` | No | `10.0.0.0/8` | CIDRs trusted as reverse proxies (for `X-Forwarded-For`). |
 
@@ -2130,14 +2132,15 @@ Token: <SHIPROCKET_WEBHOOK_TOKEN>
 | Variable | Required | Example | Notes |
 |----------|----------|---------|-------|
 | `REPLAY_APPROVAL_TOKEN` | **Prod** | `random-token` | Required in production profile for secure replay approval flows. |
-| `REPLAY_AUDIT_RETENTION_DAYS` | No | `90` | Replay audit trail retention in days. NDJSON entries older than this are pruned. Default: `90`. |
-| `OPS_MFA_ENFORCE` | No | `true` | Require MFA for ops control plane access. Default: `true`. |
+| `REPLAY_AUDIT_RETENTION_DAYS` | No | `90` | Replay audit trail retention in days (Postgres `AuditChainEntry`). Older entries are replaced by a signed checkpoint, so the chain still verifies. Default: `90`. |
+| `OPS_MFA_ENFORCE` | No | `true` | Has no effect; kept for compatibility. Every ops sign-in already needs an emailed code. |
+| `OPS_IP_ALLOWLIST_ENFORCED` | No | `false` | Refuse ops requests from outside each operator's IP allowlist. Read `OPS_CONTROL_PLANE_GUIDE.md` 2.5.1 before enabling. |
 | `OPS_METRICS_ALLOWLIST` | No | `10.0.0.1,10.0.0.2` | IP allowlist for `/metrics` endpoint. |
 | `OPS_METRICS_TOKEN` | **Prod** | `metrics-bearer-token` | Bearer token protecting metrics scrape endpoint. |
 | `ADMIN_DEFAULT_PERMISSIONS` | No | *(empty)* | Override default admin permissions (comma-separated). See `src/common/auth/admin-permissions.ts`. When unset, new admins get the built-in default set. |
 | `ADMIN_SCOPE_ENFORCEMENT` | No | `true` | Enable admin permission scope enforcement. Default: `true`. |
 | `ALLOW_ADMIN_SCOPE_BYPASS` | No | `false` | Allow admin scope bypass (dev only). Set to `true` + `ADMIN_SCOPE_ENFORCEMENT=false` in dev to skip permission enforcement. Default: `false`. |
-| `AUDIT_ANCHOR_SECRET` | No | `random-secret` | HMAC secret for tamper-evident audit log chain. |
+| `AUDIT_ANCHOR_SECRET` | No | `random-secret` | HMAC secret for the tamper-evident admin audit log chain. |
 
 ### F.11 Checkout risk
 

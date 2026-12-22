@@ -69,6 +69,7 @@ export function auditStatusTone(status: "EXECUTED" | "FAILED"): StatusTone {
 /** Plain-language names for audit action types. */
 export const AUDIT_ACTION_LABELS: Record<string, string> = {
   LOAD_SHED_CHANGE: "Traffic mode changed",
+  DELIVERY_MODE_CHANGE: "Delivery switched on or off",
   ENV_READ: "Configuration viewed",
   ENV_UPDATE: "Configuration saved",
   CONTAINER_RESTART: "Restart scheduled",
@@ -85,6 +86,9 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   USER_DEACTIVATED: "Account deactivated",
   OPS_USER_LOGGED_IN: "Signed in",
   OPS_USER_LOGGED_OUT: "Signed out",
+  QUEUE_MUTATION: "Queue changed",
+  ADMIN_PERMISSIONS_UPDATED: "Admin permissions changed",
+  IP_ALLOWLIST_VIOLATION: "Outside the IP allowlist",
 };
 
 export function auditActionLabel(actionType: string | undefined | null): string {

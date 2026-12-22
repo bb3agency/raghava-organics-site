@@ -10,17 +10,18 @@ import { TestimonialsSectionSkeleton } from "@/components/storefront/home/Testim
 import { FaqSection } from "@/components/storefront/home/FaqSection";
 import { getPublicStoreConfig } from "@/lib/storefront-settings";
 import { APP_NAME } from "@/lib/constants";
-import { STORE_TAGLINE_SHORT, HOME_META_DESCRIPTION } from "@/lib/content";
+import {
+  STORE_TAGLINE_SHORT,
+  HOME_META_DESCRIPTION,
+  HOME_META_DESCRIPTION_NO_DELIVERY,
+} from "@/lib/content";
 
-export const metadata = {
-  title: `${APP_NAME} — ${STORE_TAGLINE_SHORT}`,
-  description: HOME_META_DESCRIPTION,
-  openGraph: {
-    title: `${APP_NAME} — ${STORE_TAGLINE_SHORT}`,
-    description: HOME_META_DESCRIPTION,
-    type: "website",
-  },
-};
+export async function generateMetadata() {
+  const { deliveryEnabled } = await getPublicStoreConfig();
+  const title = `${APP_NAME} — ${STORE_TAGLINE_SHORT}`;
+  const description = deliveryEnabled ? HOME_META_DESCRIPTION : HOME_META_DESCRIPTION_NO_DELIVERY;
+  return { title, description, openGraph: { title, description, type: "website" as const } };
+}
 
 function ProductSectionSkeleton({
   background = "bg-white",
@@ -51,13 +52,13 @@ export default async function HomePage() {
 
   return (
     <div className="flex flex-col bg-white">
-      <HeroSection />
+      <HeroSection deliveryEnabled={storeConfig.deliveryEnabled} />
 
       <Suspense fallback={<ProductSectionSkeleton background="bg-white" />}>
         <FeaturedProducts />
       </Suspense>
 
-      <CategoryShowcase categories={categories} />
+      <CategoryShowcase categories={categories} deliveryEnabled={storeConfig.deliveryEnabled} />
 
       <Suspense fallback={<ProductSectionSkeleton background="bg-[#faf8f5]" />}>
         <BestsellersSection />
@@ -66,7 +67,10 @@ export default async function HomePage() {
       <Suspense fallback={<TestimonialsSectionSkeleton />}>
         {storeConfig.reviewsEnabled ? <TestimonialsSection /> : null}
       </Suspense>
-      <FaqSection isCodEnabled={storeConfig.isCodEnabled} />
+      <FaqSection
+        isCodEnabled={storeConfig.isCodEnabled}
+        deliveryEnabled={storeConfig.deliveryEnabled}
+      />
     </div>
   );
 }
