@@ -54,7 +54,11 @@ const state = {
       updateMany: vi.fn()
     },
     inventory: {
-      updateMany: vi.fn()
+      updateMany: vi.fn(),
+      findUnique: vi.fn()
+    },
+    inventoryAdjustment: {
+      create: vi.fn()
     },
     couponUsage: {
       findMany: vi.fn(),
@@ -193,7 +197,19 @@ describe('shipping worker error and retry behavior', () => {
     state.tx.payment.findUnique.mockReset();
     state.tx.payment.update.mockReset();
     state.tx.payment.updateMany.mockReset();
+    // A stock restore now goes through the movement ledger, which needs three delegates:
+    // the guarded updateMany (whose row count is the oversell guard), the read-back that
+    // snapshots before/after, and the ledger insert. mockReset() clears the implementation,
+    // so each has to be re-seeded or updateMany resolves undefined.
     state.tx.inventory.updateMany.mockReset();
+    state.tx.inventory.updateMany.mockResolvedValue({ count: 1 });
+    state.tx.inventory.findUnique.mockReset();
+    state.tx.inventory.findUnique.mockResolvedValue({
+      quantity: 10,
+      lowStockThreshold: 5,
+      lowStockAlerted: false
+    });
+    state.tx.inventoryAdjustment.create.mockReset();
     state.tx.couponUsage.findMany.mockReset();
     state.tx.couponUsage.findMany.mockResolvedValue([]);
     state.tx.couponUsage.delete.mockReset();
@@ -274,6 +290,90 @@ describe('shipping worker error and retry behavior', () => {
     expect(bookedInput.totalWeightGrams).toBeGreaterThan(600);
   });
 
+
+  it('never books a courier for an order placed without delivery', async () => {
+    boot();
+    state.tx.order.findUnique.mockResolvedValue({
+      id: 'order_nd',
+      orderNumber: 'ORD-ND',
+      status: 'CONFIRMED',
+      deliveryEnabled: false,
+      payment: { status: 'CAPTURED' },
+      shipment: null,
+      items: []
+    });
+    await state.processor?.({ name: 'create-shipment', data: { orderId: 'order_nd' } });
+    expect(state.createShipment).not.toHaveBeenCalled();
+    expect(state.shipment.create).not.toHaveBeenCalled();
+    expect(state.tx.shipment.create).not.toHaveBeenCalled();
+  });
+
+  // The worker has no live switch to look at (this fake client would throw if it tried), so
+  // turning delivery off cannot strand an order that was placed while it was on.
+  it('ships, delivers and captures COD for an order placed with delivery', async () => {
+    boot();
+    const order = {
+      id: 'order_old',
+      orderNumber: 'ORD-OLD',
+      total: 50000,
+      status: 'CONFIRMED',
+      paymentMode: 'COD',
+      deliveryEnabled: true,
+      shippingAddress: {
+        fullName: 'COD Buyer',
+        phone: '8888888888',
+        line1: 'COD Street',
+        city: 'Chennai',
+        state: 'Tamil Nadu',
+        pincode: '600001'
+      },
+      payment: { status: 'CREATED', capturedAt: null },
+      user: { email: 'cod@example.com', phone: null },
+      shipment: null,
+      items: [{ variantId: 'variant_1', quantity: 1, productName: 'Test Product', sku: 'SKU-1', unitPrice: 50000 }]
+    };
+    state.tx.order.findUnique.mockResolvedValue(order);
+    state.tx.productVariant.findMany.mockResolvedValue([
+      { id: 'variant_1', weight: 400, product: { attributes: { hsnCode: '6109' } } }
+    ]);
+    state.createShipment.mockResolvedValue({ awbNumber: 'AWB-OLD', trackingUrl: null, providerPayload: {} });
+    await state.processor?.({ name: 'create-shipment', data: { orderId: 'order_old' } });
+    expect(state.createShipment).toHaveBeenCalledTimes(1);
+
+    state.tx.shipment.findFirst.mockResolvedValue({
+      id: 'shipment_old',
+      awbNumber: 'AWB-OLD',
+      status: 'OUT_FOR_DELIVERY',
+      order: { ...order, status: 'OUT_FOR_DELIVERY' }
+    });
+    await state.processor?.({
+      name: 'update-shipment-status',
+      data: { awb: 'AWB-OLD', status: 'Delivered', description: '', location: null, occurredAt: new Date().toISOString() }
+    });
+    expect(state.tx.payment.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orderId: 'order_old' },
+        data: expect.objectContaining({ status: 'CAPTURED' })
+      })
+    );
+  });
+
+  it('a stray courier event never moves an order placed without delivery', async () => {
+    boot();
+    state.tx.shipment.findFirst.mockResolvedValue({
+      id: 'shipment_1',
+      status: 'PENDING',
+      awbNumber: 'AWB1',
+      order: { id: 'order_nd', status: 'CONFIRMED', deliveryEnabled: false, user: null, payment: null, items: [], statusHistory: [] }
+    });
+    await state.processor?.({
+      name: 'update-shipment-status',
+      data: { awb: 'AWB1', status: 'Delivered', description: '', location: null, occurredAt: new Date().toISOString() }
+    });
+    expect(state.tx.shipment.update).not.toHaveBeenCalled();
+    expect(state.tx.order.update).not.toHaveBeenCalled();
+    expect(state.notificationsAdd).not.toHaveBeenCalled();
+  });
 
   // Regression: an order manually advanced to SHIPPED from the admin status UI never had
   // an AWB booked. The worker used to return early for anything SHIPPED, so the AWB could

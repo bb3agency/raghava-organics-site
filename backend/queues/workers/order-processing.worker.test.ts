@@ -17,7 +17,11 @@ const state = {
       update: vi.fn()
     },
     inventory: {
-      updateMany: vi.fn()
+      updateMany: vi.fn(),
+      findUnique: vi.fn()
+    },
+    inventoryAdjustment: {
+      create: vi.fn()
     },
     order: {
       findUnique: vi.fn(),
@@ -76,6 +80,73 @@ function MockPrismaClient() {
   };
 }
 
+type PaymentRow = {
+  id: string;
+  orderId: string;
+  providerPaymentId: string | null;
+  status: string;
+  amount: number;
+  refundedAmountPaise: number;
+  refundPendingAmountPaise: number;
+};
+
+type NumericWrite = number | { increment?: number; decrement?: number };
+
+function applyNumericWrite(current: number, write: NumericWrite | undefined): number {
+  if (write === undefined) return current;
+  if (typeof write === 'number') return write;
+  if (typeof write.increment === 'number') return current + write.increment;
+  if (typeof write.decrement === 'number') return current - write.decrement;
+  return current;
+}
+
+/**
+ * Installs a mutable in-memory Payment row behind tx.payment.findFirst/update so
+ * the money accounting is asserted on the ROW the database ends up holding, not
+ * on the arguments of a single call. Prisma atomic ops (increment/decrement) are
+ * applied the way Postgres would, which is what makes the concurrency property
+ * tests below meaningful.
+ */
+function usePaymentRow(overrides: Partial<PaymentRow> = {}): { current: PaymentRow } {
+  const row: PaymentRow = {
+    id: 'payment_1',
+    orderId: 'order_1',
+    providerPaymentId: 'pay_1',
+    status: 'CAPTURED',
+    amount: 100000,
+    refundedAmountPaise: 0,
+    refundPendingAmountPaise: 0,
+    ...overrides
+  };
+  const handle = { current: row };
+  state.tx.payment.findFirst.mockImplementation(async () => ({ ...handle.current }));
+  state.tx.payment.update.mockImplementation(async (args: {
+    data: {
+      status?: string;
+      providerPaymentId?: string | null;
+      refundedAmountPaise?: NumericWrite;
+      refundPendingAmountPaise?: NumericWrite;
+    };
+  }) => {
+    const next: PaymentRow = {
+      ...handle.current,
+      status: args.data.status ?? handle.current.status,
+      providerPaymentId:
+        args.data.providerPaymentId === undefined
+          ? handle.current.providerPaymentId
+          : args.data.providerPaymentId,
+      refundedAmountPaise: applyNumericWrite(handle.current.refundedAmountPaise, args.data.refundedAmountPaise),
+      refundPendingAmountPaise: applyNumericWrite(
+        handle.current.refundPendingAmountPaise,
+        args.data.refundPendingAmountPaise
+      )
+    };
+    handle.current = next;
+    return { ...next };
+  });
+  return handle;
+}
+
 import { createOrderProcessingWorker } from './order-processing.worker';
 import { featureFlags } from '../../src/config/feature-flags';
 
@@ -113,6 +184,14 @@ describe('order-processing worker error and retry behavior', () => {
     state.tx.$queryRaw.mockReset();
     state.tx.payment.update.mockReset();
     state.tx.inventory.updateMany.mockReset();
+    state.tx.inventory.findUnique.mockReset();
+    state.tx.inventory.findUnique.mockResolvedValue({
+      quantity: 8,
+      lowStockThreshold: 0,
+      lowStockAlerted: false
+    });
+    state.tx.inventoryAdjustment.create.mockReset();
+    state.tx.inventoryAdjustment.create.mockResolvedValue({ id: 'adj_1' });
     state.tx.order.findUnique.mockReset();
     state.tx.order.update.mockReset();
     state.tx.order.updateMany.mockReset();
@@ -334,6 +413,91 @@ describe('order-processing worker error and retry behavior', () => {
     );
   });
 
+  // Regression: the sale used to change Inventory.quantity with no movement row, so a
+  // committed deduction had nothing explaining it. It now writes a SALE ledger row keyed
+  // `sale:<orderId>:<variantId>`, which is also what makes a redelivered job a no-op.
+  it('process-order-update writes a SALE ledger row for every deducted line', async () => {
+    boot();
+    state.tx.order.findUnique.mockResolvedValue({
+      id: 'order_led',
+      orderNumber: 'ORD-LED-1',
+      userId: 'user_1',
+      status: 'PENDING_PAYMENT',
+      discountAmount: 0,
+      coupons: [],
+      user: { email: 'customer@example.com', phone: null },
+      items: [
+        { variantId: 'variant_b', quantity: 1 },
+        { variantId: 'variant_a', quantity: 2 }
+      ],
+      payment: { id: 'payment_1', status: 'CREATED' }
+    });
+    state.tx.order.updateMany.mockResolvedValue({ count: 1 });
+    state.tx.inventory.updateMany.mockResolvedValue({ count: 1 });
+    state.tx.payment.update.mockResolvedValue(undefined);
+    state.tx.orderStatusHistory.create.mockResolvedValue(undefined);
+
+    await state.processor?.({
+      name: 'process-order-update',
+      data: { orderId: 'order_led', toStatus: 'CONFIRMED', triggeredBy: 'PAYMENT_WEBHOOK' }
+    });
+
+    const ledgerRows = state.tx.inventoryAdjustment.create.mock.calls.map(
+      ([args]) => (args as { data: { variantId: string; type: string; delta: number; idempotencyKey: string } }).data
+    );
+    expect(ledgerRows).toEqual([
+      expect.objectContaining({
+        variantId: 'variant_a',
+        type: 'SALE',
+        delta: -2,
+        actorType: 'SYSTEM',
+        orderId: 'order_led',
+        idempotencyKey: 'sale:order_led:variant_a'
+      }),
+      // Movements are applied in variantId order so concurrent multi-line orders cannot
+      // deadlock against each other.
+      expect.objectContaining({
+        variantId: 'variant_b',
+        type: 'SALE',
+        delta: -1,
+        idempotencyKey: 'sale:order_led:variant_b'
+      })
+    ]);
+  });
+
+  // Regression: the oversell guard must still refuse, and must refuse BEFORE any ledger
+  // row is written, so the rolled-back transaction leaves no phantom movement.
+  it('process-order-update refuses an oversell and writes no ledger row', async () => {
+    boot();
+    state.tx.orderStatusHistory.findFirst.mockResolvedValue(null);
+    state.tx.order.findUnique.mockResolvedValue({
+      id: 'order_short',
+      orderNumber: 'ORD-SHORT-1',
+      userId: 'user_1',
+      status: 'CONFIRMED',
+      discountAmount: 0,
+      coupons: [],
+      user: { email: 'customer@example.com', phone: null },
+      items: [{ variantId: 'variant_1', quantity: 4 }],
+      payment: { id: 'payment_cod_1', status: 'CREATED' }
+    });
+    state.tx.inventory.updateMany.mockResolvedValue({ count: 0 });
+    state.tx.order.updateMany.mockResolvedValue({ count: 1 });
+
+    await state.processor?.({
+      name: 'process-order-update',
+      data: { orderId: 'order_short', toStatus: 'CONFIRMED', triggeredBy: 'COD_ORDER_CREATED' }
+    });
+
+    expect(state.tx.inventoryAdjustment.create).not.toHaveBeenCalled();
+    // The shortfall still auto-cancels the COD order without capturing payment.
+    expect(state.tx.payment.update).not.toHaveBeenCalled();
+    expect(state.tx.order.updateMany).toHaveBeenCalledWith({
+      where: { id: 'order_short', status: 'CONFIRMED' },
+      data: { status: 'CANCELLED' }
+    });
+  });
+
   it('process-order-update confirms order from PAYMENT_FAILED when payment succeeds', async () => {
     boot();
     state.tx.order.findUnique.mockResolvedValue({
@@ -550,19 +714,10 @@ describe('order-processing worker error and retry behavior', () => {
 
   it('refund.processed for a CAPTURED payment is applied (was silently dropped by the duplicate-capture guard)', async () => {
     boot();
-    state.tx.payment.findFirst.mockResolvedValue({
-      id: 'payment_1',
-      orderId: 'order_1',
-      providerPaymentId: 'pay_1',
-      status: 'CAPTURED',
-      amount: 108572,
-      refundedAmountPaise: 0,
-      refundPendingAmountPaise: 108572
-    });
+    const payment = usePaymentRow({ amount: 108572, refundPendingAmountPaise: 108572 });
     state.tx.order.findUnique.mockResolvedValue({ id: 'order_1', status: 'CANCELLED', user: { email: null, phone: null } });
     state.tx.order.updateMany.mockResolvedValue({ count: 1 });
     state.tx.order.update.mockResolvedValue(undefined);
-    state.tx.payment.update.mockResolvedValue(undefined);
     state.tx.orderStatusHistory.create.mockResolvedValue(undefined);
 
     await state.processor?.({
@@ -577,11 +732,11 @@ describe('order-processing worker error and retry behavior', () => {
       }
     });
 
-    expect(state.tx.payment.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({ status: 'REFUNDED', refundedAmountPaise: 108572, refundPendingAmountPaise: 0 })
-      })
-    );
+    expect(payment.current).toMatchObject({
+      status: 'REFUNDED',
+      refundedAmountPaise: 108572,
+      refundPendingAmountPaise: 0
+    });
     expect(state.tx.orderStatusHistory.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ fromStatus: 'CANCELLED', toStatus: 'REFUNDED' })
     });
@@ -589,17 +744,8 @@ describe('order-processing worker error and retry behavior', () => {
 
   it('refund.failed releases the reservation, notes it under the current status and re-queues the refund', async () => {
     boot();
-    state.tx.payment.findFirst.mockResolvedValue({
-      id: 'payment_1',
-      orderId: 'order_1',
-      providerPaymentId: 'pay_1',
-      status: 'CAPTURED',
-      amount: 108572,
-      refundedAmountPaise: 0,
-      refundPendingAmountPaise: 108572
-    });
+    const payment = usePaymentRow({ amount: 108572, refundPendingAmountPaise: 108572 });
     state.tx.order.findUnique.mockResolvedValue({ id: 'order_1', status: 'CANCELLED', user: { email: null, phone: null } });
-    state.tx.payment.update.mockResolvedValue(undefined);
     state.tx.orderStatusHistory.create.mockResolvedValue(undefined);
 
     await state.processor?.({
@@ -614,9 +760,10 @@ describe('order-processing worker error and retry behavior', () => {
       }
     });
 
+    expect(payment.current.refundPendingAmountPaise).toBe(0);
     expect(state.tx.payment.update).toHaveBeenCalledWith({
       where: { id: 'payment_1' },
-      data: { refundPendingAmountPaise: 0 }
+      data: { refundPendingAmountPaise: { decrement: 108572 } }
     });
     expect(state.tx.orderStatusHistory.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
@@ -737,6 +884,35 @@ describe('order-processing worker error and retry behavior', () => {
       })
     );
     expect(state.tx.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [false, false],
+    [true, undefined]
+  ])('tells the confirmation message whether the order has delivery (%s)', async (deliveryEnabled, expected) => {
+    boot();
+    state.tx.order.findUnique.mockResolvedValue({
+      id: 'order_1',
+      status: 'PENDING_PAYMENT',
+      userId: 'user_1',
+      deliveryEnabled,
+      coupons: [],
+      user: { email: 'c@example.com', phone: null },
+      items: [{ variantId: 'variant_1', quantity: 2 }],
+      payment: { id: 'payment_1', status: 'CREATED' }
+    });
+    state.tx.order.updateMany.mockResolvedValue({ count: 1 });
+    state.tx.inventory.updateMany.mockResolvedValue({ count: 1 });
+
+    await state.processor?.({
+      name: 'process-order-update',
+      data: { orderId: 'order_1', toStatus: 'CONFIRMED', triggeredBy: 'PAYMENT_WEBHOOK', providerPaymentId: 'pay_1', providerOrderId: 'order_1' }
+    });
+
+    const call = state.notificationsAdd.mock.calls.find((args) => args[0] === 'send-primary');
+    const payload = call?.[1] as { template: string; data: Record<string, unknown> };
+    expect(payload.template).toBe('OrderConfirmed');
+    expect(payload.data['deliveryEnabled']).toBe(expected);
   });
 
   it('process-order-update enqueues invoice and uses send-primary for OrderConfirmed', async () => {
@@ -1210,17 +1386,69 @@ describe('order-processing worker error and retry behavior', () => {
     expect(sendTechnicalFailureAlert).not.toHaveBeenCalled();
   });
 
+  it('two concurrent refund.processed events for distinct refund ids add up instead of overwriting each other', async () => {
+    boot();
+    const payment = usePaymentRow({ amount: 100000, refundPendingAmountPaise: 100000 });
+    // Simulate the race: BOTH transactions read the row before either writes.
+    const preState = { ...payment.current };
+    let reads = 0;
+    state.tx.payment.findFirst.mockImplementation(async () => {
+      reads += 1;
+      return reads <= 2 ? { ...preState } : { ...payment.current };
+    });
+    state.tx.order.findUnique.mockResolvedValue({ id: 'order_1', status: 'DELIVERED', user: { email: null, phone: null } });
+    state.tx.orderStatusHistory.create.mockResolvedValue(undefined);
+
+    const event = (providerRefundId: string) => ({
+      name: 'payment-webhook',
+      data: {
+        providerOrderId: 'order_rzp_1',
+        providerPaymentId: 'pay_1',
+        providerRefundId,
+        refundAmountPaise: 50000,
+        event: 'refund.processed',
+        payload: '{}'
+      }
+    });
+
+    await state.processor?.(event('rfnd_A'));
+    await state.processor?.(event('rfnd_B'));
+
+    // The property: the two 50000-paise refunds sum. An absolute write computed
+    // from the stale pre-read would leave this at 50000 and under-report the
+    // refund, which makes the admin "Retry refund" path pay the rest a 2nd time.
+    expect(payment.current.refundedAmountPaise).toBe(100000);
+    expect(payment.current.refundPendingAmountPaise).toBe(0);
+    expect(payment.current.status).toBe('REFUNDED');
+  });
+
+  it('never leaves refundPendingAmountPaise negative when the release exceeds the reservation', async () => {
+    boot();
+    // Reservation already released elsewhere (0 pending) while a refund.processed
+    // for the full amount still arrives.
+    const payment = usePaymentRow({ amount: 100000, refundPendingAmountPaise: 0 });
+    state.tx.order.findUnique.mockResolvedValue({ id: 'order_1', status: 'DELIVERED', user: { email: null, phone: null } });
+    state.tx.orderStatusHistory.create.mockResolvedValue(undefined);
+
+    await state.processor?.({
+      name: 'payment-webhook',
+      data: {
+        providerOrderId: 'order_rzp_1',
+        providerPaymentId: 'pay_1',
+        providerRefundId: 'rfnd_A',
+        refundAmountPaise: 100000,
+        event: 'refund.processed',
+        payload: '{}'
+      }
+    });
+
+    expect(payment.current.refundedAmountPaise).toBe(100000);
+    expect(payment.current.refundPendingAmountPaise).toBe(0);
+  });
+
   it('keys the credit-note job by provider refund id so equal partial refunds each get one', async () => {
     boot();
-    state.tx.payment.findFirst.mockResolvedValue({
-      id: 'payment_1',
-      orderId: 'order_1',
-      providerPaymentId: 'pay_1',
-      status: 'CAPTURED',
-      amount: 100000,
-      refundedAmountPaise: 0,
-      refundPendingAmountPaise: 20000
-    });
+    usePaymentRow({ amount: 100000, refundPendingAmountPaise: 20000 });
     state.tx.order.findUnique.mockResolvedValue({ id: 'order_1', status: 'DELIVERED', user: { email: null, phone: null } });
 
     await state.processor?.({

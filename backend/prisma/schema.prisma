@@ -71,6 +71,34 @@ enum ShipmentStatus {
   CANCELLED
 }
 
+enum StockMovementType {
+  /// Stock left the shelf for a confirmed order.
+  SALE
+  /// Order cancelled after the sale deduction committed.
+  CANCELLATION
+  /// Goods physically came back from an approved return.
+  RETURN
+  /// Admin changed the line quantity on an existing order.
+  ORDER_ITEM_EDIT
+  /// Admin set an absolute quantity for one variant.
+  MANUAL_ADJUST
+  /// One variant inside a bulk update (shares a batchId).
+  BULK_ADJUST
+  /// One variant inside a CSV import (shares a batchId).
+  IMPORT
+  /// Opening stock recorded when the variant was created.
+  INITIAL
+  /// Drift correction after a physical count.
+  RECONCILIATION
+}
+
+enum StockActorType {
+  ADMIN
+  CUSTOMER
+  OPS
+  SYSTEM
+}
+
 enum NotificationChannel {
   EMAIL
   SMS
@@ -143,6 +171,10 @@ enum OpsActionType {
   USER_DEACTIVATED
   OPS_USER_LOGGED_IN
   OPS_USER_LOGGED_OUT
+  /// Unused; kept because Postgres cannot drop an enum value.
+  USER_KEY_ROTATED
+  QUEUE_MUTATION
+  DELIVERY_MODE_CHANGE
 }
 
 enum OpsActionStatus {
@@ -531,6 +563,7 @@ model ProductVariant {
   updatedAt      DateTime    @updatedAt
 
   @@index([productId])
+  @@index([productId, sortOrder])
   @@index([sku])
 }
 
@@ -544,17 +577,42 @@ model Inventory {
   updatedAt         DateTime       @updatedAt
 }
 
+/// Append-only ledger of every change to Inventory.quantity.
+///
+/// One row per (cause, variant). `idempotencyKey` is derived DETERMINISTICALLY from the
+/// cause and its reference (e.g. `sale:<orderId>:<variantId>`) — never a random UUID —
+/// so a BullMQ retry, a redelivered webhook, a double-clicked admin button and a sweeper
+/// racing each other all compute the SAME key and collide on the unique index instead of
+/// moving the stock twice. Rows are never updated or deleted; a mistake is corrected with
+/// a compensating movement. Written only by applyStockMovement().
 model InventoryAdjustment {
-  id            String   @id @default(uuid())
-  variantId     String
-  variant       ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
-  delta         Int
-  quantityAfter Int
-  reason        String?
-  adminUserId   String?
-  createdAt     DateTime @default(now())
+  id              String            @id @default(uuid())
+  variantId       String
+  variant         ProductVariant    @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  type            StockMovementType @default(MANUAL_ADJUST)
+  delta           Int
+  /// Snapshot of Inventory.quantity before this movement. Nullable only because rows
+  /// written before the ledger existed cannot know it.
+  quantityBefore  Int?
+  quantityAfter   Int
+  reason          String?
+  /// Actor identity. `actorLabel` is denormalised on purpose so history survives staff
+  /// offboarding and admin-user deletion.
+  actorType       StockActorType    @default(SYSTEM)
+  adminUserId     String?
+  actorLabel      String?
+  /// The document that caused the movement — exactly one is set for non-manual types.
+  orderId         String?
+  returnRequestId String?
+  /// Groups one bulk edit / CSV import / reconciliation run into a single operation.
+  batchId         String?
+  idempotencyKey  String?           @unique
+  createdAt       DateTime          @default(now())
 
   @@index([variantId, createdAt])
+  @@index([orderId])
+  @@index([batchId])
+  @@index([type, createdAt])
 }
 
 model Cart {
@@ -617,6 +675,11 @@ model Order {
   total           Int
   notes              String?
   paymentMode        PaymentMode          @default(PREPAID)
+  /// Whether the delivery layer applied when this order was placed (see
+  /// DeliveryModeState). Stamped once at creation and never updated: everything after
+  /// checkout follows THIS value, not the live switch, so flipping the switch cannot
+  /// strand an order in flight. false = the lifecycle ends at CONFIRMED.
+  deliveryEnabled    Boolean              @default(true)
   courierCompanyId              Int?
   shiprocketOrderId             String?
   selectedShippingProvider      ShippingProvider?
@@ -1026,6 +1089,20 @@ model MaintenanceState {
   phase           String?
   pendingUntil    DateTime?
   activatedAt     DateTime?
+  reason          String?
+  setByOpsUserId  String?
+  setAt           DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+}
+
+/// Durable delivery on/off switch, set only from the ops console via
+/// `POST /api/v1/ops/delivery-mode`. Singleton row; NO row means delivery is enabled.
+/// It decides how NEW checkouts behave. Existing orders follow `Order.deliveryEnabled`.
+/// Read through `common/reliability/delivery-mode.ts`.
+model DeliveryModeState {
+  id              String    @id @default(uuid())
+  singletonKey    String    @unique @default("singleton")
+  deliveryEnabled Boolean   @default(true)
   reason          String?
   setByOpsUserId  String?
   setAt           DateTime  @default(now())

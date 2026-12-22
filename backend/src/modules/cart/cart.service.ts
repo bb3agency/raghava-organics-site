@@ -7,8 +7,10 @@ import { recordFlashSaleAdmission, recordFlashSaleShardContention } from '@commo
 import { redactSensitiveData } from '@common/security/redaction';
 import { ShippingProviderAdapter } from '@common/interfaces/shipping-provider.interface';
 import type { DeliveryRateResult, ServiceabilityResult } from '@common/interfaces/shipping-provider.interface';
+import { isDeliveryEnabled } from '@common/reliability/delivery-mode';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
 import { assertCouponWithinUsageLimits } from '@common/coupons/coupon-usage';
+import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
 import {
   buildRedeemableStorefrontCouponWhere,
   isStorefrontCouponsEnabled
@@ -28,6 +30,10 @@ import { buildOrderGstTaxLines, summarizeGstTaxLines } from '@common/gst/inclusi
 import { resolveGstCheckoutContext } from '@common/gst/gst-billing';
 import { classifyInterStateSupply } from '@common/gst/pincode-state';
 import { sendTechnicalFailureAlert } from '@modules/notifications/notification-failure-alert';
+import {
+  buildShippingQuoteFingerprint,
+  type ShippingQuoteFingerprintItem
+} from './shipping-quote-fingerprint';
 import { AddCartItemInput, ApplyCouponInput, UpdateCartItemInput } from './cart.types';
 
 /**
@@ -568,7 +574,19 @@ export class CartService {
     return this.isNoopMode();
   }
 
-  async checkPincodeServiceability(pincode: string) {
+  /**
+   * @param options.deliveryEnabled - The delivery mode this checkout already resolved. Pass it
+   *   from order creation so one request never mixes two modes; omitted, the live switch is read.
+   */
+  async checkPincodeServiceability(pincode: string, options?: { deliveryEnabled?: boolean }) {
+    // Delivery switched off: there is no serviceability gate and no provider is ever called.
+    // The pincode is still collected because it decides CGST/SGST vs IGST on the invoice.
+    const deliveryEnabled =
+      options?.deliveryEnabled ?? (await isDeliveryEnabled(this.fastify.prisma, this.fastify.log));
+    if (!deliveryEnabled) {
+      return { pincode, serviceable: true };
+    }
+
     // Merchant-fulfilled local delivery: a whitelisted pincode is always serviceable and
     // the courier providers are never consulted (no serviceability calls at all).
     const localSettings = await resolveLocalDeliverySettings(this.fastify.prisma);
@@ -640,6 +658,13 @@ export class CartService {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'At least one cart item is required to calculate delivery rates', 400);
     }
 
+    // Delivery switched off: nothing to quote, so no provider, local-delivery or split logic
+    // runs and no quote is cached. The response keeps the normal shape (zero charge, GST
+    // breakup) so a client that still asks for rates keeps working.
+    if (!(await isDeliveryEnabled(this.fastify.prisma, this.fastify.log))) {
+      return this.buildDeliveryDisabledRates(cart, pincode);
+    }
+
     // Decide the fulfilment channel BEFORE quoting. A whitelisted pincode means the merchant
     // delivers the whole cart locally; otherwise any local-delivery-only product blocks the
     // checkout (it cannot be couriered) and the rest goes by courier.
@@ -707,7 +732,7 @@ export class CartService {
         provider: 'LOCAL',
         shippingChargePaise: quote.shippingChargePaise,
         estimatedDays: quote.estimatedDays
-      });
+      }, this.buildCartQuoteFingerprint(cart));
       return {
         pincode,
         shippingCharge: quote.shippingChargePaise,
@@ -746,7 +771,7 @@ export class CartService {
         shippingChargePaise: result.shippingCharge,
         estimatedDays: result.estimatedDays,
         ...(result.courierCompanyId != null ? { courierCompanyId: result.courierCompanyId } : {})
-      });
+      }, this.buildCartQuoteFingerprint(cart));
       const taxBreakup = buildTaxBreakup();
       return { ...result, ...(taxBreakup ? { taxBreakup } : {}) };
     }
@@ -772,6 +797,42 @@ export class CartService {
       shippingCharge: noopQuote.shippingChargePaise,
       estimatedDays: noopQuote.estimatedDays,
       ...(noopTaxBreakup ? { taxBreakup: noopTaxBreakup } : {})
+    };
+  }
+
+  /** `GET /cart/delivery-rates` while the delivery switch is off: zero charge, no provider. */
+  private async buildDeliveryDisabledRates(
+    cart: {
+      coupon: Coupon | null;
+      items: Array<{
+        quantity: number;
+        priceSnapshot: number;
+        variant: {
+          productId: string;
+          gstRatePercent: number;
+          product: { categoryId: string; attributes: Prisma.JsonValue };
+        };
+      }>;
+    },
+    pincode: string
+  ) {
+    const subtotal = cart.items.reduce((sum, item) => sum + item.priceSnapshot * item.quantity, 0);
+    const couponsEnabled = await isStorefrontCouponsEnabled(this.fastify.prisma);
+    const taxProfile = await this.resolveDeliveryTaxProfile(pincode);
+    const taxBreakup = taxProfile
+      ? this.buildDeliveryTaxBreakup({
+          items: cart.items,
+          discountPaise: couponsEnabled ? this.calculateDiscount(subtotal, cart.coupon, cart.items) : 0,
+          isInterState: taxProfile.isInterState
+        })
+      : null;
+    return {
+      pincode,
+      shippingCharge: 0,
+      // Required by the published response schema (minimum 1). It means nothing here; clients
+      // must hide it when `deliveryEnabled` is false in GET /store/config.
+      estimatedDays: 1,
+      ...(taxBreakup ? { taxBreakup } : {})
     };
   }
 
@@ -1015,6 +1076,43 @@ export class CartService {
     return `shipping:quote:${owner}:${pincode}:${paymentMode}`;
   }
 
+  /**
+   * Digest of the cart contents a quote is being priced for. Stored alongside the quote
+   * and re-derived on read, so a quote can only ever be honoured for the exact item set,
+   * quantities, weights/dimensions, prices and coupon it was computed from.
+   */
+  private buildCartQuoteFingerprint(cart: {
+    coupon: Coupon | null;
+    items: Array<{
+      variantId: string;
+      quantity: number;
+      priceSnapshot: number;
+      variant: {
+        weight?: number | null;
+        packageLengthCm?: number | null;
+        packageWidthCm?: number | null;
+        packageHeightCm?: number | null;
+        keepUpright?: boolean | null;
+      };
+    }>;
+  }): string {
+    const items: ShippingQuoteFingerprintItem[] = cart.items.map((item) => ({
+      variantId: item.variantId,
+      quantity: item.quantity,
+      priceSnapshot: item.priceSnapshot,
+      weightGrams: item.variant.weight ?? null,
+      lengthCm: item.variant.packageLengthCm ?? null,
+      widthCm: item.variant.packageWidthCm ?? null,
+      heightCm: item.variant.packageHeightCm ?? null,
+      keepUpright: item.variant.keepUpright ?? null
+    }));
+    return buildShippingQuoteFingerprint({
+      items,
+      couponId: cart.coupon?.id ?? null,
+      couponType: cart.coupon?.type ?? null
+    });
+  }
+
   private async persistShippingQuote(
     userId: string | undefined,
     sessionToken: string | undefined,
@@ -1026,12 +1124,13 @@ export class CartService {
       shippingChargePaise: number;
       estimatedDays: number;
       courierCompanyId?: number;
-    }
+    },
+    cartFingerprint: string
   ): Promise<void> {
     const key = this.buildShippingQuoteKey(userId, sessionToken, pincode, paymentMode);
     if (!key) return;
     try {
-      await this.fastify.redis.set(key, JSON.stringify({ cartId, ...quote }), 'EX', 1800);
+      await this.fastify.redis.set(key, JSON.stringify({ cartId, cartFingerprint, ...quote }), 'EX', 1800);
     } catch (error) {
       // Non-fatal — checkout falls back to re-computation if the quote is unavailable.
       this.fastify.log?.warn({ err: error, key }, 'persistShippingQuote: failed to cache delivery quote');
@@ -1066,15 +1165,42 @@ export class CartService {
       return null;
     }
     if (!raw) return null;
+
+    // Re-derive the fingerprint from the cart AS IT STANDS NOW. `cartId` alone is not a
+    // validity check: `Cart.userId` is @unique, so a signed-in customer's cart row (and
+    // therefore its id) survives every add/remove/re-quantify.
+    const currentCart = await this.fastify.prisma.cart.findUnique({
+      where: { id: cartId },
+      include: { coupon: true, items: CART_ITEMS_INCLUDE }
+    });
+    if (!currentCart) return null;
+    const currentFingerprint = this.buildCartQuoteFingerprint(currentCart);
+
     try {
       const parsed = JSON.parse(raw) as {
         cartId: string;
+        cartFingerprint?: string;
         provider: 'DELHIVERY' | 'SHIPROCKET' | 'LOCAL';
         shippingChargePaise: number;
         estimatedDays: number;
         courierCompanyId?: number;
       };
       if (parsed.cartId !== cartId) return null;
+      if (parsed.cartFingerprint !== currentFingerprint) {
+        // Fail closed. The caller re-quotes (it treats null as "no cached quote"), so the
+        // customer sees the correct new rate rather than a dead-end error. A quote written
+        // before this field existed has no fingerprint and is discarded for the same reason.
+        this.fastify.log?.info(
+          {
+            key,
+            cartId,
+            hadFingerprint: parsed.cartFingerprint != null,
+            reason: 'cart_changed_since_quote'
+          },
+          'getStoredShippingQuote: discarding cached delivery quote — cart no longer matches the quoted contents'
+        );
+        return null;
+      }
       return {
         provider: parsed.provider,
         shippingChargePaise: parsed.shippingChargePaise,
@@ -1245,6 +1371,19 @@ export class CartService {
       );
     }
 
+    // With delivery switched off there is no charge to waive. Refusing here also clears such a
+    // coupon from a cart it was applied to before the switch (see stripInvalidCouponFromCart).
+    if (
+      coupon.type === CouponType.FREE_SHIPPING &&
+      !(await isDeliveryEnabled(this.fastify.prisma, this.fastify.log))
+    ) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        'This coupon only covers delivery charges, and this store does not charge for delivery.',
+        400
+      );
+    }
+
     const now = new Date();
     if (coupon.validFrom > now || (coupon.validUntil && coupon.validUntil < now)) {
       throw new AppError(ERROR_CODES.COUPON_EXPIRED, 'Coupon has expired', 400);
@@ -1291,7 +1430,25 @@ export class CartService {
     }
 
     if (coupon.type === CouponType.PERCENTAGE_OFF) {
-      return Math.min(Math.floor((baseSubtotal * coupon.value) / 100), baseSubtotal);
+      // Defensive: write-side validation (coupons.service assertCouponValueWithinTypeBounds)
+      // cannot repair rows a client database already holds. A stored percentage above the cap
+      // — typically a paise amount typed into the percent field — would otherwise clamp to the
+      // whole subtotal and give the order away. Clamp, and shout about it: a silently corrected
+      // discount is how this stays unnoticed for months.
+      const { percentage, clamped } = clampStoredCouponPercentage(coupon.value);
+      if (clamped) {
+        this.fastify.log?.error(
+          {
+            couponId: coupon.id,
+            couponCode: coupon.code,
+            storedValue: coupon.value,
+            appliedPercentage: percentage,
+            maxPercentage: MAX_COUPON_PERCENTAGE
+          },
+          'calculateDiscount: PERCENTAGE_OFF coupon has a stored value above the percentage cap — clamped. Fix the coupon: a percentage value is 0-99, a fixed amount needs type FLAT_AMOUNT_OFF.'
+        );
+      }
+      return Math.min(Math.floor((baseSubtotal * percentage) / 100), baseSubtotal);
     }
     if (coupon.type === CouponType.FLAT_AMOUNT_OFF) {
       return Math.min(coupon.value, baseSubtotal);

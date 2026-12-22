@@ -23,6 +23,14 @@ describe('reconciliation worker', () => {
   const orderUpdateMany = vi.fn(async () => ({ count: 1 }));
   const orderStatusHistoryCreate = vi.fn(async () => undefined);
   const inventoryUpdateMany = vi.fn(async () => ({ count: 1 }));
+  // A stock restore now writes a movement ledger row, so the fake transaction needs the
+  // read-back that snapshots before/after and the ledger insert alongside the updateMany.
+  const inventoryFindUnique = vi.fn(async () => ({
+    quantity: 10,
+    lowStockThreshold: 5,
+    lowStockAlerted: false
+  }));
+  const inventoryAdjustmentCreate = vi.fn(async () => undefined);
   const orderFindUnique = vi.fn(async () => ({
     id: 'order_refund',
     status: 'CONFIRMED',
@@ -38,8 +46,10 @@ describe('reconciliation worker', () => {
         findUnique: orderFindUnique
       },
       inventory: {
-        updateMany: inventoryUpdateMany
+        updateMany: inventoryUpdateMany,
+        findUnique: inventoryFindUnique
       },
+      inventoryAdjustment: { create: inventoryAdjustmentCreate },
       orderStatusHistory: { create: orderStatusHistoryCreate, findFirst: vi.fn(async () => null) },
       cart: { findFirst: vi.fn(async () => ({ id: 'cart_1' })) },
       cartReservation: { deleteMany: vi.fn(async () => ({ count: 0 })) },
@@ -105,7 +115,17 @@ describe('reconciliation worker', () => {
     orderUpdate.mockReset();
     orderUpdateMany.mockReset();
     orderStatusHistoryCreate.mockReset();
+    // mockReset() clears the implementation too, so the row count the ledger's guard reads
+    // has to be re-seeded or updateMany resolves undefined.
     inventoryUpdateMany.mockReset();
+    inventoryUpdateMany.mockResolvedValue({ count: 1 });
+    inventoryFindUnique.mockReset();
+    inventoryFindUnique.mockResolvedValue({
+      quantity: 10,
+      lowStockThreshold: 5,
+      lowStockAlerted: false
+    });
+    inventoryAdjustmentCreate.mockReset();
     orderFindUnique.mockReset();
     transactionFn.mockClear();
     queueAdd.mockReset();
@@ -164,6 +184,28 @@ describe('reconciliation worker', () => {
         })
       })
     );
+  });
+
+  it.each([
+    ['confirmed for days with no shipment', 'CONFIRMED'],
+    ['shipped with no shipment row', 'SHIPPED']
+  ])('raises nothing for an order placed without delivery: %s', async (_name, status) => {
+    createReconciliationWorker({} as never, workerDeps);
+    const order = {
+      id: 'order_1',
+      status,
+      createdAt: new Date(Date.now() - 6 * 24 * 60 * 60 * 1000),
+      payment: { status: 'CAPTURED' },
+      shipment: null
+    };
+    orders = [{ ...order, deliveryEnabled: false }];
+    await processor?.({ name: 'run-order-lifecycle-check' });
+    expect(issueCreate).not.toHaveBeenCalled();
+
+    // The same order WITH delivery is still reported when it claims to be shipped.
+    orders = [{ ...order, deliveryEnabled: true }];
+    await processor?.({ name: 'run-order-lifecycle-check' });
+    expect(issueCreate).toHaveBeenCalledTimes(status === 'SHIPPED' ? 1 : 0);
   });
 
   it('auto-heals captured payment orders stuck in pending payment by enqueuing process-order-update', async () => {

@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual, randomUUID } from 'crypto';
 import { buildRefundOwed, refundOwedWhere } from './refund-owed';
-import { isMerchantOnlyRefundNote } from '@common/payments/refund-retry-policy';
+import { REFUND_NOTE, isMerchantOnlyRefundNote } from '@common/payments/refund-retry-policy';
 import {
   AnalyticsEventType,
   Coupon,
@@ -19,6 +19,7 @@ import { AppError } from '@common/errors/app-error';
 import { ERROR_CODES } from '@common/errors/error-codes';
 import { escapeCsvCell } from '@common/security/csv-cell';
 import { decryptOpsConfigValue } from '@common/security/ops-config-crypto';
+import { isProductionLikeEnv } from '@common/security/webhook-allowlist';
 import { resolvePickupPincode } from '@common/shipping/resolve-pickup-pincode';
 import { cartonize } from '@common/shipping/cartonize';
 import {
@@ -27,6 +28,7 @@ import {
 } from '@common/shipping/local-delivery-split';
 import { parseBoxPresets } from '@common/shipping/select-box-preset';
 import { normalizeShippingWebhookPayload, readStrictDelhiveryOccurredAt } from '@common/shipping/normalize-shipping-webhook-payload';
+import { isDeliveryEnabled, orderHasDelivery } from '@common/reliability/delivery-mode';
 import { buildWebhookInboxRedriveSpec, type WebhookInboxRedriveSpec } from '@common/reliability/webhook-inbox-reclaim';
 import type { CheckoutRiskAssessmentPort } from '@common/interfaces/checkout-risk.interface';
 import { PaymentProviderAdapter } from '@common/interfaces/payment-provider.interface';
@@ -55,7 +57,16 @@ import { SettingsService } from '@modules/settings/settings.service';
 import { recordCheckoutPath, recordWebhookEvent } from '@common/observability/metrics';
 import { isStorefrontCouponsEnabled } from '@common/coupons/coupons-feature';
 import { assertCouponWithinUsageLimits, finalizeCouponUsageForOrder, releaseCouponUsageForOrder, type CouponLimitClient } from '@common/coupons/coupon-usage';
+import { clampStoredCouponPercentage, MAX_COUPON_PERCENTAGE } from '@common/coupons/percentage-cap';
 import { restoreOrderInventoryOnCancel } from '@common/orders/restore-inventory-on-cancel';
+import {
+  applyStockMovements,
+  buildStockIdempotencyKey,
+  InsufficientStockError,
+  MissingInventoryRowError,
+  type StockMovementInput
+} from '@common/inventory/apply-stock-movement';
+import { invalidateProductsListCache } from '@common/cache/products-list-cache';
 import { releaseReservationsForOrder } from '@common/orders/release-reservations';
 import {
   AdminRetriggerNotificationInput,
@@ -134,7 +145,8 @@ export function findStaleCartPrices(lines: PriceCheckCartLine[]): StaleCartPrice
 
 /** One order's worth of a cart after splitting across fulfilment channels. */
 type FulfilmentGroup = {
-  channel: 'LOCAL' | 'COURIER';
+  /** NONE = the delivery switch is off: nothing is delivered, quoted or charged. */
+  channel: 'LOCAL' | 'COURIER' | 'NONE';
   items: CheckoutCartItem[];
   subtotal: number;
   shippingCharge: number;
@@ -186,6 +198,50 @@ export class OrdersService {
         }))
       }
     );
+  }
+
+  /** Refuses an action that needs a delivery layer on an order placed without one. */
+  private assertOrderHasDelivery(order: { deliveryEnabled?: boolean | null }, message: string): void {
+    if (!orderHasDelivery(order)) {
+      throw new AppError(ERROR_CODES.DELIVERY_DISABLED, message, 409);
+    }
+  }
+
+  /**
+   * The customer was shown a zero delivery charge and this checkout would now add one. That
+   * happens when the delivery switch is turned back on between the quote and the payment.
+   * Refuse with PRICE_CHANGED so the storefront re-quotes and shows the new total first.
+   */
+  private assertDeliveryChargeWasShown(shownPaise: number | undefined, chargedPaise: number): void {
+    if (shownPaise === 0 && chargedPaise > 0) {
+      throw new AppError(
+        ERROR_CODES.PRICE_CHANGED,
+        'A delivery charge now applies to this order. Please review the updated total before paying.',
+        409
+      );
+    }
+  }
+
+  /**
+   * Drop the cached storefront product list after a committed stock movement.
+   *
+   * Always called AFTER the transaction commits: inside it, a later rollback would have
+   * dropped the cache for a change that never happened. Best effort — a failure here only
+   * costs a stale list until the TTL expires, and must never fail the order operation.
+   */
+  private async invalidateProductsListCacheAfterCommit(context: Record<string, unknown>): Promise<void> {
+    const redis = this.fastify.redis;
+    if (!redis) {
+      return;
+    }
+    try {
+      await invalidateProductsListCache(redis);
+    } catch (error) {
+      this.fastify.log?.warn(
+        { err: error, ...context },
+        'Failed to invalidate products-list cache after an inventory movement'
+      );
+    }
   }
 
   private async updateOrderStatusWithCas(input: {
@@ -274,7 +330,15 @@ export class OrdersService {
     hasItems?: boolean;
     pickupPincodeConfigured?: boolean;
     selectedShippingProvider?: string | null;
+    deliveryEnabled?: boolean | null;
   }): { canShipNow: boolean; shipBlockReason: string | null } {
+    // Placed while the delivery switch was off: there is nothing to book, ever.
+    if (!orderHasDelivery(input)) {
+      return {
+        canShipNow: false,
+        shipBlockReason: 'This order was placed without delivery, so there is nothing to ship.'
+      };
+    }
     // Merchant-fulfilled local delivery: no courier shipment is ever booked. The admin
     // fulfils directly and advances the status manually from the order detail panel.
     if (input.selectedShippingProvider === 'LOCAL') {
@@ -493,9 +557,30 @@ export class OrdersService {
     subtotal: number;
     discountAmount: number;
     freeShippingCoupon: boolean;
+    /** The delivery mode this checkout resolved once, up front. */
+    deliveryEnabled: boolean;
     selectedShippingProviderHint?: string | undefined;
     courierCompanyIdHint?: number | undefined;
-  }): Promise<{ mode: LocalDeliverySplitMode; group: FulfilmentGroup }> {
+  }): Promise<{ mode: LocalDeliverySplitMode | 'NO_DELIVERY'; group: FulfilmentGroup }> {
+    // Delivery switched off: no provider, no charge, and local-delivery-only products are
+    // sellable to any pincode because nothing is couriered. Client hints are ignored.
+    if (!input.deliveryEnabled) {
+      return {
+        mode: 'NO_DELIVERY',
+        group: {
+          channel: 'NONE',
+          items: input.cart.items,
+          subtotal: input.subtotal,
+          shippingCharge: 0,
+          discountAmount: input.discountAmount,
+          total: Math.max(input.subtotal - input.discountAmount, 0),
+          selectedShippingProvider: null,
+          courierCompanyId: null,
+          estimatedDays: null
+        }
+      };
+    }
+
     // Free-above threshold is evaluated on the whole-cart subtotal.
     const localQuote = await input.cartService.getLocalDeliveryQuoteForCheckout(
       input.destinationPincode,
@@ -680,6 +765,20 @@ export class OrdersService {
       throw new AppError(ERROR_CODES.UNAUTHORISED, 'Authentication required before checkout', 401);
     }
 
+    // Read the switch once, straight from Postgres, and use that answer for this whole
+    // checkout: the gate, the charge and the stamp on the order must never disagree.
+    const deliveryEnabled = await isDeliveryEnabled(this.fastify.prisma, this.fastify.log, {
+      fresh: true
+    });
+    if (!deliveryEnabled && input.paymentMode === 'COD') {
+      // COD cash is only recorded as collected on DELIVERED, which such an order never reaches.
+      throw new AppError(
+        ERROR_CODES.DELIVERY_DISABLED,
+        'Cash on Delivery is not available. Please pay online.',
+        409
+      );
+    }
+
     const address =
       userId && input.addressId
         ? await this.fastify.prisma.address.findFirst({
@@ -706,7 +805,9 @@ export class OrdersService {
     }
 
     const cartService = new CartService(this.fastify);
-    const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode);
+    const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode, {
+      deliveryEnabled
+    });
     if (!serviceability.serviceable) {
       throw new AppError(
         ERROR_CODES.PINCODE_NOT_SERVICEABLE,
@@ -807,7 +908,7 @@ export class OrdersService {
         );
       }
       const couponsEnabled = await isStorefrontCouponsEnabled(tx);
-      const effectiveCoupon = couponsEnabled ? cart.coupon : null;
+      const effectiveCoupon = this.resolveCheckoutCoupon(cart.coupon, couponsEnabled, deliveryEnabled);
       if (effectiveCoupon) {
         await this.validateOrderCoupon(effectiveCoupon, subtotal, userId, cart.items, tx);
       }
@@ -834,6 +935,7 @@ export class OrdersService {
         subtotal,
         discountAmount,
         freeShippingCoupon: effectiveCoupon?.type === CouponType.FREE_SHIPPING,
+        deliveryEnabled,
         ...(input.selectedShippingProvider !== undefined
           ? { selectedShippingProviderHint: input.selectedShippingProvider }
           : {}),
@@ -841,6 +943,7 @@ export class OrdersService {
           ? { courierCompanyIdHint: input.courierCompanyId }
           : {})
       });
+      this.assertDeliveryChargeWasShown(input.shippingChargePaise, group.shippingCharge);
 
       if (requestedPaymentMode === 'COD') {
         const codSettings = await tx.storeSettings.findUnique({
@@ -863,6 +966,7 @@ export class OrdersService {
           orderNumber,
           userId,
           status: orderStatus,
+          deliveryEnabled,
           ...({ paymentMode: requestedPaymentMode } as Record<string, unknown>),
           ...(group.selectedShippingProvider
             ? ({ selectedShippingProvider: group.selectedShippingProvider } as Record<string, unknown>)
@@ -881,7 +985,10 @@ export class OrdersService {
           },
           subtotal: group.subtotal,
           shippingCharge: group.shippingCharge,
-          ...({ shippingChargeQuotedPaise: group.shippingCharge } as Record<string, unknown>),
+          // Nothing was quoted when the delivery switch is off, so the column stays null.
+          ...(deliveryEnabled
+            ? ({ shippingChargeQuotedPaise: group.shippingCharge } as Record<string, unknown>)
+            : {}),
           discountAmount: group.discountAmount,
           total: group.total,
           ...(input.notes !== undefined ? { notes: input.notes } : {}),
@@ -1255,7 +1362,13 @@ export class OrdersService {
     return { invoiceNumber: invoice.invoiceNumber, pdfUrl: invoice.pdfUrl };
   }
 
-  async cancelMyOrder(userId: string, orderId: string, input?: CancelOrderInput) {
+  /**
+   * Customer-initiated cancel. The input is intentionally NARROWER than the admin
+   * `CancelOrderInput`: a customer may give a reason but never an amount. Choosing a
+   * partial refund is an admin decision (`adminCancelOrder` / `adminUpdateOrderStatus`);
+   * a customer cancel always refunds the full remaining refundable balance.
+   */
+  async cancelMyOrder(userId: string, orderId: string, input?: { reason?: string }) {
     let queuedRefund = false;
     let refundReason = '';
     const updatedOrder = await this.fastify.prisma.$transaction(async (tx) => {
@@ -1349,34 +1462,26 @@ export class OrdersService {
         if (!existing.payment.providerPaymentId) {
           throw new AppError(ERROR_CODES.CONFLICT, 'Missing provider payment id for refund', 409);
         }
-        if (
-          input?.refundAmountPaise !== undefined &&
-          (input.refundAmountPaise <= 0 ||
-            // Cap against the REMAINING refundable balance, not the full captured
-            // amount — otherwise a PARTIALLY_REFUNDED payment could be re-refunded up
-            // to 100% on each call. (The refunds worker also atomically clamps to the
-            // remaining balance; this is the earlier, clearer rejection.)
-            input.refundAmountPaise >
-              existing.payment.amount -
-                existing.payment.refundedAmountPaise -
-                existing.payment.refundPendingAmountPaise)
-        ) {
-          throw new AppError(
-            ERROR_CODES.VALIDATION_ERROR,
-            'Invalid refund amount for captured payment',
-            400
-          );
-        }
+        // No amount is accepted or validated here any more: the customer cancel body no
+        // longer carries `refundAmountPaise` (core 0.6.1). The refund job is enqueued with
+        // no amount at all, which the refunds worker reads as "the full refundable balance".
         queuedRefund = true;
         refundReason = input?.reason?.trim() || 'Order cancelled and refunded by customer';
       }
 
-      await restoreOrderInventoryOnCancel(tx, {
-        id: existing.id,
-        paymentMode: existing.paymentMode,
-        items: existing.items,
-        statusHistory: existing.statusHistory
-      });
+      await restoreOrderInventoryOnCancel(
+        tx,
+        {
+          id: existing.id,
+          paymentMode: existing.paymentMode,
+          items: existing.items,
+          statusHistory: existing.statusHistory
+        },
+        {
+          actor: { type: 'CUSTOMER', label: userId },
+          reason: `Restocked by customer cancellation of order ${existing.orderNumber}`
+        }
+      );
 
       await releaseCouponUsageForOrder(tx, existing.id);
 
@@ -1414,15 +1519,20 @@ export class OrdersService {
 
     if (queuedRefund) {
       try {
-        await this.enqueueOutboxMessage('refunds', 'initiate-razorpay-refund', {
-          orderId: updatedOrder.id,
-          reason: refundReason,
-          ...(input?.refundAmountPaise !== undefined
-            ? { refundAmountPaise: input.refundAmountPaise }
-            : {}),
-          initiatedBy: 'CUSTOMER',
-          sourceStatus: OrderStatus.CANCELLED
-        });
+        // No `refundAmountPaise`: the worker refunds the full refundable balance. The jobId
+        // is deterministic (and matches `adminCancelOrder`'s full-refund id for the same
+        // order) so a double-click or a retried request cannot queue a second refund job.
+        await this.enqueueOutboxMessage(
+          'refunds',
+          'initiate-razorpay-refund',
+          {
+            orderId: updatedOrder.id,
+            reason: refundReason,
+            initiatedBy: 'CUSTOMER',
+            sourceStatus: OrderStatus.CANCELLED
+          },
+          `initiate-razorpay-refund:${updatedOrder.id}:full:cancelled`
+        );
       } catch (error) {
         await sendTechnicalFailureAlert({
           prisma: this.fastify.prisma,
@@ -1452,6 +1562,7 @@ export class OrdersService {
       updatedOrder.user?.phone ?? null
     );
     await this.enqueueShipmentCancellation(updatedOrder.id, updatedOrder.shipment);
+    await this.invalidateProductsListCacheAfterCommit({ orderId: updatedOrder.id, cause: 'customer-cancel' });
     recordCheckoutPath('/api/v1/orders/:id/cancel', 'success');
     return this.serializeOrder(updatedOrder, {
       exposeProviderReferences: false,
@@ -1662,6 +1773,12 @@ export class OrdersService {
       throw new AppError(ERROR_CODES.UNAUTHORISED, 'Authentication required before checkout', 401);
     }
 
+    // Read the switch once, straight from Postgres. The answer is stored on the checkout
+    // session, and confirm-prepaid uses that stored value rather than the live switch.
+    const deliveryEnabled = await isDeliveryEnabled(this.fastify.prisma, this.fastify.log, {
+      fresh: true
+    });
+
     const address = input.addressId
       ? await this.fastify.prisma.address.findFirst({ where: { id: input.addressId, userId } })
       : null;
@@ -1677,7 +1794,9 @@ export class OrdersService {
     }
 
     const cartService = new CartService(this.fastify);
-    const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode);
+    const serviceability = await cartService.checkPincodeServiceability(shippingAddress.pincode, {
+      deliveryEnabled
+    });
     if (!serviceability.serviceable) {
       throw new AppError(ERROR_CODES.PINCODE_NOT_SERVICEABLE, 'Delivery is unavailable for this pincode', 422);
     }
@@ -1759,7 +1878,7 @@ export class OrdersService {
     }
 
     const couponsEnabled = await isStorefrontCouponsEnabled(this.fastify.prisma);
-    const effectiveCoupon = couponsEnabled ? cart.coupon : null;
+    const effectiveCoupon = this.resolveCheckoutCoupon(cart.coupon, couponsEnabled, deliveryEnabled);
     if (effectiveCoupon) {
       await this.validateOrderCoupon(effectiveCoupon, subtotal, userId, cart.items, this.fastify.prisma);
     }
@@ -1778,6 +1897,7 @@ export class OrdersService {
       subtotal,
       discountAmount,
       freeShippingCoupon: effectiveCoupon?.type === CouponType.FREE_SHIPPING,
+      deliveryEnabled,
       ...(input.selectedShippingProvider !== undefined
         ? { selectedShippingProviderHint: input.selectedShippingProvider }
         : {}),
@@ -1786,6 +1906,7 @@ export class OrdersService {
         : {})
     });
 
+    this.assertDeliveryChargeWasShown(input.shippingChargePaise, group.shippingCharge);
     const shippingCharge = group.shippingCharge;
     const total = group.total;
 
@@ -1824,6 +1945,7 @@ export class OrdersService {
       razorpayOrderId: razorpayOrder.providerOrderId,
       selectedShippingProvider: group.selectedShippingProvider,
       courierCompanyId: group.courierCompanyId,
+      deliveryEnabled,
       items: cart.items.map((item) => ({
         variantId: item.variantId,
         productName: item.variant.product.name,
@@ -1869,6 +1991,8 @@ export class OrdersService {
       razorpayOrderId: string;
       selectedShippingProvider?: string | null;
       courierCompanyId?: number | null;
+      /** Absent on sessions prepared before this field existed; those had delivery. */
+      deliveryEnabled?: boolean;
       items: Array<{ variantId: string; productName: string; variantName: string; sku: string; quantity: number; unitPrice: number; totalPrice: number; weightGrams?: number | null }>;
       // Vestigial: the short-lived split release wrote a `groups` array. Local delivery no
       // longer splits, so a session carrying more than one group is stale — reject it below
@@ -1924,6 +2048,9 @@ export class OrdersService {
       throw new AppError(ERROR_CODES.CONFLICT, 'Payment confirmation already in progress for this session', 409);
     }
 
+    // What the customer agreed to and paid for, even if the switch moved since.
+    const deliveryEnabled = orderHasDelivery(session);
+
     try {
       const createdOrder = await this.fastify.prisma.$transaction(async (tx) => {
         const effectiveCoupon = session.couponId
@@ -1941,6 +2068,7 @@ export class OrdersService {
             userId,
             status: OrderStatus.CONFIRMED,
             paymentMode: 'PREPAID',
+            deliveryEnabled,
             ...(session.selectedShippingProvider
               ? ({ selectedShippingProvider: session.selectedShippingProvider } as Record<string, unknown>)
               : {}),
@@ -1958,7 +2086,9 @@ export class OrdersService {
             },
             subtotal: session.subtotal,
             shippingCharge: session.shippingCharge,
-            ...({ shippingChargeQuotedPaise: session.shippingCharge } as Record<string, unknown>),
+            ...(deliveryEnabled
+              ? ({ shippingChargeQuotedPaise: session.shippingCharge } as Record<string, unknown>)
+              : {}),
             discountAmount: session.discountAmount,
             total: session.total,
             ...(session.notes ? { notes: session.notes } : {}),
@@ -2553,125 +2683,121 @@ export class OrdersService {
     ]);
     // Frontend integration contract:
     // - Browser clients MUST NOT call this webhook route directly.
-    // - Delhivery Push API: client creates their own secret, tells Delhivery to echo it back
-    //   as `Authorization: Token <DELHIVERY_WEBHOOK_TOKEN>`. Token is optional — if unset, all
-    //   Delhivery webhooks are accepted (rely on SHIPPING_WEBHOOK_ALLOWLIST_CIDR instead).
+    // - Delhivery Push API: the merchant creates their own secret and tells Delhivery (via their
+    //   account manager) to echo it back as `Authorization: Token <DELHIVERY_WEBHOOK_TOKEN>`.
     // - Shiprocket expects `x-api-key: <SHIPROCKET_WEBHOOK_TOKEN>` (per official Shiprocket docs).
-    //   Also accepts `Authorization: Bearer <SHIPROCKET_WEBHOOK_TOKEN>` for backward compatibility.
-    //   Token is optional — if unset, all Shiprocket webhooks are accepted.
-    // - `noop` fallback acceptance is for local/dev simulation only.
+    //   `Authorization: Bearer <SHIPROCKET_WEBHOOK_TOKEN>` is also accepted for compatibility.
+    //
+    // SECURITY — fail closed. Neither provider token is optional. A shipping webhook that cannot be
+    // authenticated against a *configured* provider secret is rejected with 401 and changes no
+    // order, shipment or payment state. There is no accept-all path:
+    //   * the IP allowlist is NOT a compensating control — an empty allowlist means "allowlist
+    //     disabled", not "deny", so with no token and no allowlist the endpoint was fully open;
+    //   * an unauthenticated DELIVERED callback carrying a guessable AWB used to mark a COD order
+    //     delivered and its payment CAPTURED, i.e. record money nobody collected.
+    // The provider is bound to the secret that actually matched, never to the shape of an
+    // attacker-supplied header, so a caller cannot steer validation onto an unconfigured provider.
+    // `noop` simulation acceptance is confined to non-production-like runtimes.
     const startedAt = Date.now();
     const env = (runtimeConfig.NODE_ENV ?? process.env.NODE_ENV ?? 'development').toLowerCase();
+    const productionLike = isProductionLikeEnv(env);
 
-    // In dual-shipping mode both providers post to the same endpoint.
-    // Detect which provider sent this call from auth header format rather than
-    // trusting SHIPPING_PROVIDER (which names only one of the two active providers).
-    //   Delhivery: Authorization: Token <secret>
-    //   Shiprocket: x-api-key: <secret>  OR  Authorization: Bearer <secret>
-    // When runtimeConfig is empty (test harness), fall back to process.env
-    const hasDelhivery = Boolean(
-      (runtimeConfig.DELHIVERY_API_KEY ?? process.env.DELHIVERY_API_KEY ?? '').trim()
-    );
+    // Provider credentials decide which providers may legitimately call us.
+    // When runtimeConfig is empty (test harness), fall back to process.env.
+    const readShippingConfig = (key: string): string =>
+      (runtimeConfig[key] ?? process.env[key] ?? '').trim();
+
+    const hasDelhivery = Boolean(readShippingConfig('DELHIVERY_API_KEY'));
     const hasShiprocket =
-      Boolean((runtimeConfig.SHIPROCKET_EMAIL ?? process.env.SHIPROCKET_EMAIL ?? '').trim()) &&
-      Boolean((runtimeConfig.SHIPROCKET_PASSWORD ?? process.env.SHIPROCKET_PASSWORD ?? '').trim());
-    const isDualMode = hasDelhivery && hasShiprocket;
+      Boolean(readShippingConfig('SHIPROCKET_EMAIL')) && Boolean(readShippingConfig('SHIPROCKET_PASSWORD'));
 
-    let activeProvider: string;
-    if (isDualMode) {
-      // Discriminate by auth header prefix so each provider's token is validated correctly.
-      const looksLikeDelhivery =
-        typeof authHeader === 'string' && authHeader.trimStart().startsWith('Token ');
-      activeProvider = looksLikeDelhivery ? 'delhivery' : 'shiprocket';
-    } else {
-      // No credentials configured — noop mode (dev/test only, or unconfigured instance).
-      // SHIPPING_PROVIDER env var is intentionally NOT used; provider detection is credential-based.
-      activeProvider = hasDelhivery
-        ? 'delhivery'
-        : hasShiprocket
-          ? 'shiprocket'
-          : 'noop';
+    let delhiveryWebhookSecret = readShippingConfig('DELHIVERY_WEBHOOK_TOKEN');
+    if (!delhiveryWebhookSecret && env === 'test') {
+      // Test-only: the e2e harness configures DELHIVERY_API_KEY alone and signs with it.
+      delhiveryWebhookSecret = readShippingConfig('DELHIVERY_API_KEY');
+    }
+    const shiprocketWebhookSecret = readShippingConfig('SHIPROCKET_WEBHOOK_TOKEN');
+
+    // Every configured provider secret is a candidate; the request is authenticated if it matches
+    // one of them (constant-time). No early break: the same number of comparisons runs either way.
+    type ShippingWebhookCandidate = {
+      provider: 'delhivery' | 'shiprocket';
+      acceptedHeaders: readonly string[];
+    };
+    const candidates: ShippingWebhookCandidate[] = [];
+    if (hasDelhivery && delhiveryWebhookSecret) {
+      candidates.push({ provider: 'delhivery', acceptedHeaders: [`Token ${delhiveryWebhookSecret}`] });
+    }
+    if (hasShiprocket && shiprocketWebhookSecret) {
+      candidates.push({
+        provider: 'shiprocket',
+        acceptedHeaders: [shiprocketWebhookSecret, `Bearer ${shiprocketWebhookSecret}`]
+      });
     }
 
-    const isShiprocket = activeProvider === 'shiprocket';
-    // isNoopShipping: true when SHIPPING_PROVIDER=noop or delhivery is configured with placeholder/empty API key
-    const isNoopShipping = activeProvider === 'noop';
-
-    let effectiveWebhookSecret: string;
-    if (isShiprocket) {
-      effectiveWebhookSecret = (runtimeConfig.SHIPROCKET_WEBHOOK_TOKEN ?? process.env.SHIPROCKET_WEBHOOK_TOKEN ?? '').trim();
-    } else if (isNoopShipping) {
-      const headerToken =
-        typeof authHeader === 'string' ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
-      effectiveWebhookSecret = headerToken || 'noop';
-    } else {
-      let webhookSecret = (runtimeConfig.DELHIVERY_WEBHOOK_TOKEN ?? '').trim();
-      if (
-        !webhookSecret &&
-        env === 'test' &&
-        typeof process.env.DELHIVERY_WEBHOOK_TOKEN === 'string'
-      ) {
-        webhookSecret = process.env.DELHIVERY_WEBHOOK_TOKEN.trim();
-      }
-      // Test-only: accept DELHIVERY_API_KEY as the secret if webhook token is unset and header uses Token <apiKey>
-      if (!webhookSecret && env === 'test' && typeof process.env.DELHIVERY_API_KEY === 'string') {
-        webhookSecret = process.env.DELHIVERY_API_KEY.trim();
-      }
-      effectiveWebhookSecret = webhookSecret;
-    }
-
-    // Test-only fallback: allow env-based secret to avoid 500 in e2e tests
-    if (!effectiveWebhookSecret && env === 'test') {
-      if (isShiprocket && process.env.SHIPROCKET_WEBHOOK_TOKEN) {
-        effectiveWebhookSecret = process.env.SHIPROCKET_WEBHOOK_TOKEN.trim();
-      }
-      if (!isShiprocket && process.env.DELHIVERY_WEBHOOK_TOKEN) {
-        effectiveWebhookSecret = process.env.DELHIVERY_WEBHOOK_TOKEN.trim();
-      }
-      if (!effectiveWebhookSecret) {
-        effectiveWebhookSecret = 'test-secret';
+    let matchedProvider: 'delhivery' | 'shiprocket' | 'noop' | null = null;
+    for (const candidate of candidates) {
+      for (const acceptedHeader of candidate.acceptedHeaders) {
+        const matches = this.secureTokenMatch(authHeader, acceptedHeader);
+        if (matches && matchedProvider === null) {
+          matchedProvider = candidate.provider;
+        }
       }
     }
 
-    // Both DELHIVERY_WEBHOOK_TOKEN and SHIPROCKET_WEBHOOK_TOKEN are optional.
-    // Delhivery does NOT generate or provide a webhook secret — the merchant creates their own
-    // secret and tells Delhivery (via their account manager) to echo it back in the
-    // Authorization header on every push call. If DELHIVERY_WEBHOOK_TOKEN is not configured,
-    // we accept all Delhivery webhooks and rely on IP allowlisting (SHIPPING_WEBHOOK_ALLOWLIST_CIDR)
-    // for security. Same behaviour as Shiprocket. Idempotency/dedup protects against replay.
-
-    let tokenValid: boolean;
-    if (isNoopShipping) {
-      // In noop/placeholder mode, accept any non-empty token to keep local simulations unblocked.
-      tokenValid = typeof authHeader === 'string' && authHeader.trim().length > 0;
-    } else if (isShiprocket) {
-      if (!effectiveWebhookSecret) {
-        // No token configured — accept all Shiprocket webhooks (optional auth).
-        tokenValid = true;
-      } else {
-        const headerToken =
-          typeof authHeader === 'string' ? authHeader.replace(/^Bearer\s+/i, '') : '';
-        tokenValid = this.secureTokenMatch(headerToken, effectiveWebhookSecret);
-      }
-    } else {
-      if (!effectiveWebhookSecret) {
-        // No token configured — accept all Delhivery webhooks (optional auth).
-        tokenValid = true;
-      } else {
-        const expectedToken = `Token ${effectiveWebhookSecret}`;
-        tokenValid = this.secureTokenMatch(authHeader, expectedToken);
-      }
+    // Local simulation only: with no provider credentials at all and a non-production-like runtime,
+    // any non-empty token stands in for a courier. Unreachable in production-like profiles.
+    const noopSimulationAllowed = !hasDelhivery && !hasShiprocket && !productionLike;
+    if (
+      matchedProvider === null &&
+      noopSimulationAllowed &&
+      typeof authHeader === 'string' &&
+      authHeader.trim().length > 0
+    ) {
+      matchedProvider = 'noop';
     }
 
-    if (!tokenValid) {
+    if (matchedProvider === null) {
+      const missingConfigKeys = [
+        hasDelhivery && !delhiveryWebhookSecret ? 'DELHIVERY_WEBHOOK_TOKEN' : null,
+        hasShiprocket && !shiprocketWebhookSecret ? 'SHIPROCKET_WEBHOOK_TOKEN' : null,
+        !hasDelhivery && !hasShiprocket
+          ? 'DELHIVERY_API_KEY (or SHIPROCKET_EMAIL + SHIPROCKET_PASSWORD)'
+          : null
+      ].filter((key): key is string => key !== null);
+
       recordWebhookEvent({
         provider: 'shipping',
         event: 'unknown',
         result: 'rejected',
         durationMs: Date.now() - startedAt
       });
+
+      if (missingConfigKeys.length > 0) {
+        // Alert-raising: the backend emails active Ops/Admin users on log.error. This is the only
+        // signal an operator gets that courier callbacks are being dropped wholesale.
+        this.fastify.log?.error(
+          {
+            provider: 'shipping',
+            missingConfigKeys,
+            remediation:
+              'Set the provider webhook token via Ops config (POST /api/v1/ops/config/save) and restart API + workers. Until then every courier callback is rejected and shipment statuses will not advance.'
+          },
+          'Shipping webhook rejected: no provider webhook secret is configured, so no courier callback can be authenticated'
+        );
+      } else {
+        this.fastify.log?.warn(
+          { provider: 'shipping' },
+          'Shipping webhook rejected: auth header matched no configured provider secret'
+        );
+      }
+
       throw new AppError(ERROR_CODES.UNAUTHORISED, 'Invalid shipping webhook token', 401);
     }
+
+    const activeProvider = matchedProvider;
+    const isShiprocket = activeProvider === 'shiprocket';
+    const isNoopShipping = activeProvider === 'noop';
 
     const webhookRawBytes = typeof payload === 'string' ? Buffer.from(payload) : payload;
     let parsedRaw: unknown;
@@ -2848,6 +2974,7 @@ export class OrdersService {
     const baseWhere = {
       ...(query.status !== undefined ? { status: query.status } : {}),
       ...(query.paymentMode !== undefined ? { paymentMode: query.paymentMode } : {}),
+      ...(query.deliveryEnabled !== undefined ? { deliveryEnabled: query.deliveryEnabled } : {}),
       ...((fromDate || toDate) && {
         createdAt: {
           ...(fromDate ? { gte: fromDate } : {}),
@@ -2891,6 +3018,7 @@ export class OrdersService {
           userId: true,
           status: true,
           paymentMode: true,
+          deliveryEnabled: true,
           selectedShippingProvider: true,
           subtotal: true,
           shippingCharge: true,
@@ -2933,8 +3061,10 @@ export class OrdersService {
           shipmentStatus: item.shipment?.status ?? null,
           awbNumber: item.shipment?.awbNumber ?? null,
           selectedShippingProvider:
-            ((item as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null
+            ((item as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null,
+          deliveryEnabled: item.deliveryEnabled
         }),
+        deliveryEnabled: orderHasDelivery(item),
         isLocalDelivery:
           (((item as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null) === 'LOCAL',
         shippingMode: 'MANUAL',
@@ -2985,6 +3115,7 @@ export class OrdersService {
         orderNumber: true,
         status: true,
         paymentMode: true,
+        deliveryEnabled: true,
         selectedShippingProvider: true,
         total: true,
         createdAt: true,
@@ -3013,6 +3144,7 @@ export class OrdersService {
     type BoardItem = {
       canShipNow: boolean;
       shipBlockReason: string | null;
+      deliveryEnabled: boolean;
       isLocalDelivery: boolean;
       shippingMode: 'AUTO' | 'MANUAL';
       id: string;
@@ -3058,8 +3190,10 @@ export class OrdersService {
           shipmentStatus: order.shipment?.status ?? null,
           awbNumber: order.shipment?.awbNumber ?? null,
           selectedShippingProvider:
-            ((order as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null
+            ((order as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null,
+          deliveryEnabled: order.deliveryEnabled
         }),
+        deliveryEnabled: orderHasDelivery(order),
         isLocalDelivery:
           (((order as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null) === 'LOCAL',
         shippingMode: 'MANUAL',
@@ -3248,11 +3382,11 @@ export class OrdersService {
       }
     }
 
-    // Local delivery orders skip cartonization entirely — no courier box dimensions or
+    // Local delivery orders (and orders placed without delivery) skip cartonization entirely — no courier box dimensions or
     // packaging weight are needed when the merchant delivers directly.
     const isLocalDeliveryOrder =
       ((order as Record<string, unknown>)['selectedShippingProvider'] as string | null) === 'LOCAL';
-    const packingBox = isLocalDeliveryOrder ? null : await this.computeOrderPackingBox(order.items);
+    const packingBox = isLocalDeliveryOrder || !orderHasDelivery(order) ? null : await this.computeOrderPackingBox(order.items);
     return { ...this.serializeOrder(order), packingBox };
   }
 
@@ -3395,6 +3529,15 @@ export class OrdersService {
           ERROR_CODES.INVALID_STATUS_TRANSITION,
           'Order confirmation is webhook-driven and cannot be set manually',
           409
+        );
+      }
+
+      // Placed while the delivery switch was off: the lifecycle ends at CONFIRMED, and the
+      // merchant can still cancel or refund.
+      if (input.status !== OrderStatus.CANCELLED && input.status !== OrderStatus.REFUNDED) {
+        this.assertOrderHasDelivery(
+          existing,
+          'This order was placed without delivery, so it stays confirmed. It can only be cancelled or refunded.'
         );
       }
 
@@ -3580,12 +3723,19 @@ export class OrdersService {
           refundSourceStatus = existing.status;
         }
 
-        await restoreOrderInventoryOnCancel(tx, {
-          id: existing.id,
-          paymentMode: existing.paymentMode,
-          items: existing.items,
-          statusHistory: existing.statusHistory
-        });
+        await restoreOrderInventoryOnCancel(
+          tx,
+          {
+            id: existing.id,
+            paymentMode: existing.paymentMode,
+            items: existing.items,
+            statusHistory: existing.statusHistory
+          },
+          {
+            actor: { type: 'ADMIN' },
+            reason: `Restocked by admin status change of order ${existing.orderNumber} to CANCELLED`
+          }
+        );
 
         await releaseCouponUsageForOrder(tx, existing.id);
       }
@@ -3664,6 +3814,10 @@ export class OrdersService {
 
     if (updatedOrder.status === OrderStatus.CANCELLED) {
       await this.enqueueShipmentCancellation(updatedOrder.id, updatedOrder.shipment);
+      await this.invalidateProductsListCacheAfterCommit({
+        orderId: updatedOrder.id,
+        cause: 'admin-status-cancel'
+      });
     }
 
     if (localStatusNotificationTemplate && updatedOrder.status === input.status) {
@@ -3737,6 +3891,11 @@ export class OrdersService {
     if (!existing) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Order not found', 404);
     }
+
+    this.assertOrderHasDelivery(
+      existing,
+      'This order was placed without delivery, so there is nothing to ship.'
+    );
 
     // Defense in depth: local delivery orders never book a courier shipment, even if a
     // client bypasses the disabled UI action.
@@ -3821,12 +3980,15 @@ export class OrdersService {
     return this.serializeOrder(existing);
   }
 
-  /** Rejects fulfilment actions on terminal orders (cancelled/refunded) or cancelled shipments. */
+  /** Rejects fulfilment actions on orders without delivery and on terminal (cancelled/refunded) orders. */
   private async assertOrderFulfilmentActive(orderId: string, action: string): Promise<void> {
     const order = await this.fastify.prisma.order.findUnique({
       where: { id: orderId },
-      select: { status: true }
+      select: { status: true, deliveryEnabled: true }
     });
+    if (order) {
+      this.assertOrderHasDelivery(order, `Cannot ${action}: this order was placed without delivery.`);
+    }
     if (order && (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED)) {
       throw new AppError(
         ERROR_CODES.INVALID_STATUS_TRANSITION,
@@ -3864,6 +4026,11 @@ export class OrdersService {
     if (!existing) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Order not found', 404);
     }
+
+    this.assertOrderHasDelivery(
+      existing,
+      'This order was placed without delivery, so no courier AWB applies.'
+    );
 
     const selectedProvider =
       ((existing as Record<string, unknown>)['selectedShippingProvider'] as string | null) ?? null;
@@ -4373,12 +4540,19 @@ export class OrdersService {
         }
       });
 
-      await restoreOrderInventoryOnCancel(tx, {
-        id: existing.id,
-        paymentMode: existing.paymentMode,
-        items: existing.items,
-        statusHistory: existing.statusHistory
-      });
+      await restoreOrderInventoryOnCancel(
+        tx,
+        {
+          id: existing.id,
+          paymentMode: existing.paymentMode,
+          items: existing.items,
+          statusHistory: existing.statusHistory
+        },
+        {
+          actor: { type: 'ADMIN' },
+          reason: `Restocked by admin cancellation of order ${existing.orderNumber}`
+        }
+      );
 
       await releaseCouponUsageForOrder(tx, existing.id);
 
@@ -4460,6 +4634,7 @@ export class OrdersService {
         updatedOrder.user?.phone ?? null
       );
       await this.enqueueShipmentCancellation(updatedOrder.id, updatedOrder.shipment);
+      await this.invalidateProductsListCacheAfterCommit({ orderId: updatedOrder.id, cause: 'admin-cancel' });
     }
 
     return this.serializeOrder(updatedOrder);
@@ -4472,6 +4647,7 @@ export class OrdersService {
         id: true,
         orderNumber: true,
         status: true,
+        deliveryEnabled: true,
         selectedShippingProvider: true,
         user: {
           select: {
@@ -4510,6 +4686,17 @@ export class OrdersService {
       PAYMENT_FAILED: 'PaymentFailed'
     };
     let template = input.template ?? statusToTemplate[order.status] ?? 'OrderConfirmed';
+    if (
+      template === 'OrderShipped' ||
+      template === 'OutForDelivery' ||
+      template === 'LocalOrderOutForDelivery' ||
+      template === 'OrderDelivered'
+    ) {
+      this.assertOrderHasDelivery(
+        order,
+        'This order was placed without delivery, so no shipping or delivery message can be sent for it.'
+      );
+    }
     if (isLocalDeliveryOrder && (template === 'OrderShipped' || template === 'OutForDelivery')) {
       // Merchant-fulfilled local delivery: no courier, no AWB, no tracking link —
       // use the local wording instead of the courier templates.
@@ -4517,9 +4704,11 @@ export class OrdersService {
     }
 
     // Shipped/OFD templates render AWB + tracking link when available.
-    const notificationData: Record<string, string> = {
+    const notificationData: Record<string, string | boolean> = {
       orderId: order.id,
       orderNumber: order.orderNumber,
+      // Selects the order-confirmed wording that promises no dispatch or tracking.
+      ...(orderHasDelivery(order) ? {} : { deliveryEnabled: false }),
       ...(order.shipment?.awbNumber ? { awb: order.shipment.awbNumber } : {}),
       ...(order.shipment?.trackingUrl ? { trackingUrl: order.shipment.trackingUrl } : {})
     };
@@ -4663,6 +4852,22 @@ export class OrdersService {
     }
   }
 
+  /**
+   * The coupon a checkout actually uses. A FREE_SHIPPING coupon left on the cart from before
+   * the delivery switch went off is ignored: it is worth nothing with no delivery charge, and
+   * it must neither block the checkout nor burn one of the customer's uses.
+   */
+  private resolveCheckoutCoupon(
+    coupon: Coupon | null,
+    couponsEnabled: boolean,
+    deliveryEnabled: boolean
+  ): Coupon | null {
+    if (!couponsEnabled || (!deliveryEnabled && coupon?.type === CouponType.FREE_SHIPPING)) {
+      return null;
+    }
+    return coupon;
+  }
+
   private async validateOrderCoupon(
     coupon: Coupon,
     subtotal: number,
@@ -4730,7 +4935,29 @@ export class OrdersService {
     }
 
     if (coupon.type === 'PERCENTAGE_OFF') {
-      return Math.min(Math.floor((baseSubtotal * coupon.value) / 100), baseSubtotal);
+      // Defensive: write-side validation (coupons.service assertCouponValueWithinTypeBounds)
+      // cannot repair rows a client database already holds. A stored percentage above the cap
+      // — typically a paise amount typed into the percent field — would otherwise clamp to the
+      // whole subtotal and give the order away. Clamp, and shout about it: a silently corrected
+      // discount is how this stays unnoticed for months.
+      //
+      // This is the SECOND apply site: cart.service.calculateDiscount previews the discount,
+      // this one writes the order total. Both clamp through the same shared helper so the two
+      // can never drift apart on the number.
+      const { percentage, clamped } = clampStoredCouponPercentage(coupon.value);
+      if (clamped) {
+        this.fastify.log?.error(
+          {
+            couponId: coupon.id,
+            couponCode: coupon.code,
+            storedValue: coupon.value,
+            appliedPercentage: percentage,
+            maxPercentage: MAX_COUPON_PERCENTAGE
+          },
+          'calculateOrderDiscount: PERCENTAGE_OFF coupon has a stored value above the percentage cap — clamped. Fix the coupon: a percentage value is 0-99, a fixed amount needs type FLAT_AMOUNT_OFF.'
+        );
+      }
+      return Math.min(Math.floor((baseSubtotal * percentage) / 100), baseSubtotal);
     }
 
     if (coupon.type === 'FLAT_AMOUNT_OFF') {
@@ -5234,6 +5461,10 @@ export class OrdersService {
     if (!order) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Order not found', 404);
     }
+    this.assertOrderHasDelivery(
+      order,
+      'Return requests are not available for this order. Please contact the store for help.'
+    );
     if (order.status !== OrderStatus.DELIVERED) {
       throw new AppError(
         ERROR_CODES.INVALID_STATUS_TRANSITION,
@@ -5306,6 +5537,154 @@ export class OrdersService {
     REFUNDED: []
   };
 
+  /**
+   * The lifecycle stage at which returned goods go back on the shelf.
+   *
+   * `PICKED_UP` only means the courier collected the parcel from the customer — the units
+   * are in transit and not yet inspected, so advertising them as sellable would oversell.
+   * `REFUNDED` is reached by the merchant once the goods are back and accepted (the
+   * customer-facing copy for `PICKED_UP` says the refund follows "once they are checked"),
+   * and it is terminal, so exactly one transition enters it.
+   */
+  private static readonly RETURN_RESTOCK_STATUS: ReturnRequestStatus = 'REFUNDED';
+
+  /**
+   * Resolve a return request's `items` JSON into per-variant restock quantities.
+   *
+   * Returns are line-level with partial quantities (`{ orderItemId, quantity }`), so only the
+   * quantities actually returned go back on the shelf. Quantities are clamped to the ordered
+   * quantity and summed per variant, because two order lines can point at the same variant
+   * and one movement key per variant is what keeps the restock idempotent.
+   */
+  private async resolveReturnRestockQuantities(
+    tx: Prisma.TransactionClient,
+    rawItems: unknown
+  ): Promise<Map<string, number>> {
+    const lines = Array.isArray(rawItems) ? rawItems : [];
+    const requested = new Map<string, number>();
+    for (const line of lines) {
+      if (!line || typeof line !== 'object') {
+        continue;
+      }
+      const { orderItemId, quantity } = line as { orderItemId?: unknown; quantity?: unknown };
+      if (typeof orderItemId !== 'string' || typeof quantity !== 'number' || !Number.isFinite(quantity)) {
+        continue;
+      }
+      const qty = Math.trunc(quantity);
+      if (qty <= 0) {
+        continue;
+      }
+      requested.set(orderItemId, (requested.get(orderItemId) ?? 0) + qty);
+    }
+
+    const perVariant = new Map<string, number>();
+    if (requested.size === 0) {
+      return perVariant;
+    }
+
+    const orderItems = await tx.orderItem.findMany({
+      where: { id: { in: [...requested.keys()] } },
+      select: { id: true, variantId: true, quantity: true }
+    });
+
+    for (const orderItem of orderItems) {
+      const capped = Math.min(requested.get(orderItem.id) ?? 0, orderItem.quantity);
+      if (capped <= 0) {
+        continue;
+      }
+      perVariant.set(orderItem.variantId, (perVariant.get(orderItem.variantId) ?? 0) + capped);
+    }
+
+    return perVariant;
+  }
+
+  /** Best-effort human label for the acting admin, denormalised into the stock ledger. */
+  private async resolveAdminActorLabel(adminUserId: string): Promise<string> {
+    try {
+      const admin = await this.fastify.prisma.user?.findUnique({
+        where: { id: adminUserId },
+        select: { email: true }
+      });
+      if (admin?.email) {
+        return admin.email;
+      }
+    } catch (error) {
+      this.fastify.log?.warn({ err: error, adminUserId }, 'Failed to resolve admin label for stock ledger');
+    }
+    return `admin:${adminUserId}`;
+  }
+
+  /**
+   * Price a return request's `items` JSON into the amount of money that must go back.
+   *
+   * Rule (stated once, here, because every caller must mean the same thing by it):
+   *   refund = Σ(orderItem.unitPrice × returnedQty)  −  that value's pro-rata share of the
+   *            order-level `discountAmount`,  and never any part of `shippingCharge`.
+   *
+   * - **Returned lines only.** A return is line-level and partial, so the whole order's total
+   *   is the wrong number. Quantities are clamped to the quantity actually ordered.
+   * - **Tax rides along.** This codebase stores GST *inclusive* in `unitPrice` (there is no
+   *   separate tax column on Order or OrderItem — `total = subtotal + shippingCharge −
+   *   discountAmount`), so the tax on a returned line is refunded automatically and in
+   *   exactly the proportion it was charged. Nothing extra to apportion.
+   * - **Discount is apportioned, not ignored.** The customer paid the discounted price, so
+   *   refunding the undiscounted line value would hand back more than was ever collected.
+   *   The share is `round(grossReturned × discountAmount / subtotal)` against the ORDER's
+   *   own pre-edit subtotal, which is the base the discount was computed on.
+   * - **Shipping is never refunded on a return.** Delivery was performed and paid for; a
+   *   return is not a cancellation. (A cancellation, which does refund shipping, is the
+   *   separate `cancelMyOrder` / `adminCancelOrder` path.)
+   * - **Never over-refund.** The result is clamped to the payment's remaining refundable
+   *   balance; the refunds worker clamps again atomically, so under-refunding leaves a
+   *   visible owed balance while over-refunding is impossible.
+   */
+  private resolveReturnRefundAmountPaise(
+    rawItems: unknown,
+    order: {
+      subtotal: number;
+      discountAmount: number;
+      items: Array<{ id: string; quantity: number; unitPrice: number }>;
+    }
+  ): number {
+    const lines = Array.isArray(rawItems) ? rawItems : [];
+    const requested = new Map<string, number>();
+    for (const line of lines) {
+      if (!line || typeof line !== 'object') {
+        continue;
+      }
+      const { orderItemId, quantity } = line as { orderItemId?: unknown; quantity?: unknown };
+      if (typeof orderItemId !== 'string' || typeof quantity !== 'number' || !Number.isFinite(quantity)) {
+        continue;
+      }
+      const qty = Math.trunc(quantity);
+      if (qty <= 0) {
+        continue;
+      }
+      requested.set(orderItemId, (requested.get(orderItemId) ?? 0) + qty);
+    }
+
+    let grossReturnedPaise = 0;
+    const orderItems = Array.isArray(order.items) ? order.items : [];
+    for (const orderItem of orderItems) {
+      const capped = Math.min(requested.get(orderItem.id) ?? 0, orderItem.quantity);
+      if (capped <= 0) {
+        continue;
+      }
+      grossReturnedPaise += capped * orderItem.unitPrice;
+    }
+
+    if (grossReturnedPaise <= 0) {
+      return 0;
+    }
+
+    const discountShare =
+      order.discountAmount > 0 && order.subtotal > 0
+        ? Math.round((grossReturnedPaise * order.discountAmount) / order.subtotal)
+        : 0;
+
+    return Math.max(grossReturnedPaise - discountShare, 0);
+  }
+
   async adminUpdateReturnRequest(
     adminUserId: string,
     returnRequestId: string,
@@ -5327,21 +5706,239 @@ export class OrdersService {
       );
     }
 
-    const updated = (await this.fastify.prisma.returnRequest.update({
-      where: { id: returnRequestId },
-      data: {
-        status: input.status,
-        adminNote: input.adminNote
-          ? `${input.adminNote} [admin:${adminUserId}]`
-          : `Updated by admin [admin:${adminUserId}]`
-      }
-    })) as {
+    type UpdatedReturnRequest = {
       id: string;
       orderId: string;
       status: string;
       adminNote: string | null;
       updatedAt: Date;
     };
+
+    const adminNote = input.adminNote
+      ? `${input.adminNote} [admin:${adminUserId}]`
+      : `Updated by admin [admin:${adminUserId}]`;
+
+    // The goods are only back on the shelf at the restock stage, and only on a real
+    // transition into it — a no-op re-save of an already-REFUNDED return must not restock
+    // again (the ledger key would refuse it anyway, but there is no reason to try).
+    const shouldRestock =
+      input.status === OrdersService.RETURN_RESTOCK_STATUS && input.status !== returnRequest.status;
+
+    // --- Refund plan for the terminal REFUNDED step -------------------------------------
+    // PICKED_UP → REFUNDED is where the money goes back. Until core 0.6.1 this step only
+    // restocked the goods and emailed "refund processed", so the merchant kept the cash AND
+    // gave the stock back. The plan is computed on the SAME condition as the restock (a real
+    // transition only), so a no-op re-save of an already-REFUNDED return plans nothing.
+    type ReturnRefundPlan =
+      | { kind: 'PROVIDER'; amountPaise: number }
+      | { kind: 'MANUAL'; amountPaise: number; reason: string };
+    let refundPlan: ReturnRefundPlan | null = null;
+
+    if (shouldRestock) {
+      const orderForRefund = await this.fastify.prisma.order.findUnique({
+        where: { id: returnRequest.orderId },
+        select: {
+          id: true,
+          status: true,
+          paymentMode: true,
+          subtotal: true,
+          discountAmount: true,
+          items: { select: { id: true, quantity: true, unitPrice: true } },
+          payment: {
+            select: {
+              status: true,
+              providerPaymentId: true,
+              amount: true,
+              refundedAmountPaise: true,
+              refundPendingAmountPaise: true
+            }
+          }
+        }
+      });
+
+      if (orderForRefund) {
+        const amountPaise = this.resolveReturnRefundAmountPaise(returnRequest.items, orderForRefund);
+        const payment = orderForRefund.payment;
+        const refundable = payment
+          ? Math.max(payment.amount - payment.refundedAmountPaise - payment.refundPendingAmountPaise, 0)
+          : 0;
+        const providerRefundable = Boolean(
+          payment &&
+            payment.providerPaymentId &&
+            (payment.status === PaymentStatus.CAPTURED ||
+              payment.status === PaymentStatus.PARTIALLY_REFUNDED)
+        );
+
+        if (amountPaise <= 0) {
+          // The items JSON priced to nothing (empty, unmatched line ids, or a 100% discount).
+          // Never guess an amount — make it an admin task instead of a silent no-op.
+          refundPlan = {
+            kind: 'MANUAL',
+            amountPaise: 0,
+            reason:
+              'the returned lines could not be priced automatically — review the return and refund manually'
+          };
+        } else if (!providerRefundable) {
+          // COD (and any order whose payment was never captured through a provider) has no
+          // captured provider payment to reverse: `providerPaymentId` is null and every refund
+          // entry point rejects on it. A silent no-op is what caused this defect, so the
+          // outcome is instead an explicit, admin-visible "refund owed" recorded on the order
+          // timeline — and the customer is told a human will arrange it, not that money is
+          // already on its way.
+          refundPlan = {
+            kind: 'MANUAL',
+            amountPaise,
+            reason:
+              orderForRefund.paymentMode === 'COD'
+                ? 'collect-on-delivery order — there is no captured online payment to reverse'
+                : 'no captured provider payment is available to refund'
+          };
+        } else if (refundable <= 0) {
+          refundPlan = {
+            kind: 'MANUAL',
+            amountPaise,
+            reason: 'the payment has no refundable balance left'
+          };
+        } else {
+          refundPlan = { kind: 'PROVIDER', amountPaise: Math.min(amountPaise, refundable) };
+        }
+      }
+    }
+
+    let updated: UpdatedReturnRequest;
+
+    if (shouldRestock) {
+      const actorLabel = await this.resolveAdminActorLabel(adminUserId);
+      const fromStatus = returnRequest.status;
+      updated = await this.fastify.prisma.$transaction(async (tx) => {
+        // Compare-and-set the return status so two concurrent PATCHes cannot both run the
+        // restock side of this transition.
+        const claimed = await tx.returnRequest.updateMany({
+          where: { id: returnRequestId, status: fromStatus },
+          data: { status: input.status, adminNote }
+        });
+        if (claimed.count === 0) {
+          throw new AppError(ERROR_CODES.CONFLICT, 'Return request state changed concurrently', 409);
+        }
+
+        const perVariant = await this.resolveReturnRestockQuantities(tx, returnRequest.items);
+        const movements: StockMovementInput[] = [...perVariant.entries()].map(([variantId, quantity]) => ({
+          variantId,
+          delta: quantity,
+          type: 'RETURN',
+          idempotencyKey: buildStockIdempotencyKey('return', returnRequestId, variantId),
+          reason: `Restocked by return request ${returnRequestId}`,
+          actor: { type: 'ADMIN', adminUserId, label: actorLabel },
+          returnRequestId
+        }));
+
+        if (movements.length > 0) {
+          try {
+            await applyStockMovements(tx, movements);
+          } catch (stockError) {
+            if (stockError instanceof MissingInventoryRowError) {
+              throw new AppError(
+                ERROR_CODES.CONFLICT,
+                `Cannot restock returned variant ${stockError.variantId}: no inventory record exists`,
+                409
+              );
+            }
+            throw stockError;
+          }
+        }
+
+        // Audit the money decision on the ORDER's timeline, as every other refund path
+        // does, and in the same transaction as the status claim — so the record and the
+        // claim stand or fall together. A refund event is not a status change: from == to.
+        if (refundPlan && tx.orderStatusHistory) {
+          const orderNow = await tx.order?.findUnique({
+            where: { id: returnRequest.orderId },
+            select: { status: true }
+          });
+          const orderStatus = orderNow?.status ?? OrderStatus.DELIVERED;
+          await tx.orderStatusHistory.create({
+            data: {
+              orderId: returnRequest.orderId,
+              fromStatus: orderStatus,
+              toStatus: orderStatus,
+              triggeredBy: 'ADMIN',
+              note:
+                refundPlan.kind === 'PROVIDER'
+                  ? `Return refund requested for return request ${returnRequestId} (${refundPlan.amountPaise} paise) [admin:${adminUserId}]`
+                  : `${REFUND_NOTE.stillOwed} (${refundPlan.amountPaise} paise) for return request ${returnRequestId} — ${refundPlan.reason}. Refund the customer manually. [admin:${adminUserId}]`
+            }
+          });
+        }
+
+        return (await tx.returnRequest.findUniqueOrThrow({
+          where: { id: returnRequestId }
+        })) as unknown as UpdatedReturnRequest;
+      });
+
+      // Enqueued only after the claim has committed, so a rolled-back transition can never
+      // leave a refund job behind. The jobId is DETERMINISTIC in the return request id: a
+      // re-save, a double-click or a replayed request all map to the same job, and the
+      // refunds worker's atomic CAS gate is the final guarantee that the money leaves once.
+      if (refundPlan?.kind === 'PROVIDER') {
+        try {
+          await this.enqueueOutboxMessage(
+            'refunds',
+            'initiate-razorpay-refund',
+            {
+              orderId: returnRequest.orderId,
+              reason: `Refund for approved return request ${returnRequestId}`,
+              refundAmountPaise: refundPlan.amountPaise,
+              initiatedBy: 'ADMIN'
+            },
+            `initiate-razorpay-refund:return:${returnRequestId}`
+          );
+        } catch (error) {
+          await sendTechnicalFailureAlert({
+            prisma: this.fastify.prisma,
+            template: 'RefundInitiation',
+            channel: 'UNKNOWN',
+            recipient: returnRequest.orderId,
+            errorMessage: error instanceof Error ? error.message : 'Unknown refund enqueue error',
+            failureStage: 'QUEUE_ENQUEUE',
+            domain: 'orders',
+            component: 'return-request-refund-enqueue',
+            queueName: 'refunds',
+            jobName: 'initiate-razorpay-refund'
+          });
+          this.fastify.log.error(
+            {
+              returnRequestId,
+              orderId: returnRequest.orderId,
+              error: error instanceof Error ? error.message : 'Unknown refund enqueue error'
+            },
+            'Failed to enqueue return-request refund initiation job'
+          );
+        }
+      } else if (refundPlan) {
+        this.fastify.log.warn(
+          {
+            returnRequestId,
+            orderId: returnRequest.orderId,
+            amountPaise: refundPlan.amountPaise,
+            reason: refundPlan.reason
+          },
+          'Return marked REFUNDED but no automatic refund is possible — manual refund owed'
+        );
+      }
+
+      await this.invalidateProductsListCacheAfterCommit({
+        returnRequestId,
+        cause: 'return-restock'
+      });
+    } else {
+      updated = (await this.fastify.prisma.returnRequest.update({
+        where: { id: returnRequestId },
+        data: {
+          status: input.status,
+          adminNote
+        }
+      })) as UpdatedReturnRequest;
+    }
 
     // Notify the customer about the decision (real transitions only — not no-op re-saves).
     // Routed via `send-primary` so it honours the merchant's per-template channel toggles
@@ -5362,8 +5959,19 @@ export class OrdersService {
             APPROVED: 'approved — our team will arrange the pickup of your items',
             REJECTED: 'declined — please contact support if you have questions',
             PICKED_UP: 'items picked up — your refund follows once they are checked',
-            REFUNDED: 'refund processed — it may take 5-7 business days to reflect'
+            // Overwritten below for REFUNDED: the old fixed copy promised a refund on every
+            // path, including the ones where no money actually moves.
+            REFUNDED: 'return completed'
           };
+          // Tell the truth about what actually happened to the money. A provider refund is
+          // genuinely on its way; a COD / unpriceable return needs a human, and the customer
+          // must be told that rather than be left waiting 5-7 days for nothing.
+          if (input.status === OrdersService.RETURN_RESTOCK_STATUS) {
+            statusLines[input.status] =
+              refundPlan?.kind === 'PROVIDER'
+                ? 'refund approved and sent to your bank — it may take 5-7 business days to reflect'
+                : 'return accepted — our team will contact you shortly to arrange your refund';
+          }
           await this.fastify.queues.notifications.add(
             'send-primary',
             {
@@ -5458,6 +6066,7 @@ export class OrdersService {
       orderNumber: string;
       userId: string;
       status: OrderStatus;
+      deliveryEnabled?: boolean | null;
       shippingAddress: unknown;
       subtotal: number;
       shippingCharge: number;
@@ -5546,6 +6155,7 @@ export class OrdersService {
     const exposeInternalReferences = options?.exposeInternalReferences ?? true;
     const selectedShippingProviderValue =
       ((order as Record<string, unknown>)['selectedShippingProvider'] as string | null | undefined) ?? null;
+    const deliveryEnabled = orderHasDelivery(order);
     const shipActionState = this.resolveShipActionState({
       status: order.status,
       paymentMode:
@@ -5555,10 +6165,14 @@ export class OrdersService {
       awbNumber: order.shipment?.awbNumber ?? null,
       hasCompleteShippingAddress: this.hasCompleteShippingAddress(order.shippingAddress),
       hasItems: order.items.length > 0,
-      selectedShippingProvider: selectedShippingProviderValue
+      selectedShippingProvider: selectedShippingProviderValue,
+      deliveryEnabled
     });
     return {
       ...shipActionState,
+      // false = placed while the delivery switch was off; the UIs hide everything about
+      // shipping for this order. Follows the order, never the live switch.
+      deliveryEnabled,
       // Merchant-fulfilled local delivery flag — admin + storefront UIs branch on this.
       isLocalDelivery: selectedShippingProviderValue === 'LOCAL',
       shippingMode: 'MANUAL',
@@ -6008,11 +6622,15 @@ export class OrdersService {
    * @param adminUserId - The admin performing the update
    * @param orderId - The order UUID
    * @param updates - Array of { orderItemId, quantity } changes
+   * @param requestIdempotencyKey - The caller's HTTP `idempotency-key`, when it sent one.
+   *   It scopes the stock-movement keys so a retry of THIS edit is a no-op while a later,
+   *   genuinely different edit of the same line still moves stock.
    */
   async adminUpdateOrderItems(
     adminUserId: string,
     orderId: string,
-    updates: Array<{ orderItemId: string; quantity: number }>
+    updates: Array<{ orderItemId: string; quantity: number }>,
+    requestIdempotencyKey?: string | null
   ) {
     const order = await this.fastify.prisma.order.findUnique({
       where: { id: orderId },
@@ -6025,7 +6643,8 @@ export class OrdersService {
             unitPrice: true,
             totalPrice: true
           }
-        }
+        },
+        payment: { select: { id: true, status: true, amount: true } }
       }
     });
 
@@ -6037,6 +6656,38 @@ export class OrdersService {
       throw new AppError(
         ERROR_CODES.CONFLICT,
         `Cannot update items on an order with status ${order.status}. Only PENDING_PAYMENT or CONFIRMED orders can be modified.`,
+        409
+      );
+    }
+
+    // --- Captured-money gate (core 0.6.1) ------------------------------------------------
+    // `CONFIRMED` is reachable with the prepaid payment already CAPTURED for the OLD total.
+    // Rewriting `subtotal`/`total` there moved no money in either direction: a reduction
+    // silently kept the difference, an increase left the order under-collected, and because
+    // every downstream amount check compares against `payment.amount`, neither showed up
+    // anywhere. Editing lines is therefore refused once money has been captured.
+    //
+    // Why refuse rather than auto-refund the difference: an invoice has already been issued
+    // for the captured figure and this codebase has no credit notes, so an automatic partial
+    // refund would leave a legal record that disagrees with the money — trading a silent
+    // money bug for a silent invoice bug. Refusing produces no wrong refund at all, and the
+    // correct operation already exists and is well tested: cancel + refund (full or partial)
+    // and re-place. An increase has no top-up mechanism in the codebase at all.
+    //
+    // The gate is on CAPTURED MONEY, not on the status: a COD order sits at CONFIRMED with a
+    // payment row that is still CREATED, nothing has been collected, and the courier collects
+    // whatever `order.total` says at delivery. That edit stays allowed — it is the case an
+    // admin actually needs ("the customer wants one jar fewer, it hasn't shipped") — and the
+    // transaction below re-stamps `payment.amount` so the two can never drift apart.
+    const capturedStatuses: PaymentStatus[] = [
+      PaymentStatus.CAPTURED,
+      PaymentStatus.PARTIALLY_REFUNDED,
+      PaymentStatus.REFUNDED
+    ];
+    if (order.payment && capturedStatuses.includes(order.payment.status)) {
+      throw new AppError(
+        ERROR_CODES.ORDER_PAYMENT_CAPTURED,
+        'This order has already been paid, so its items can no longer be changed. Cancel the order and issue a refund (full or partial) instead, then place a corrected order.',
         409
       );
     }
@@ -6058,7 +6709,30 @@ export class OrdersService {
       }
     }
 
-    return this.fastify.prisma.$transaction(async (tx) => {
+    // Stock-movement scope for this edit. A line edit may legitimately repeat for the same
+    // order and variant, so `order-item:<orderId>` alone would silently swallow the second
+    // edit. The reference therefore carries an edit token: the caller's HTTP
+    // `idempotency-key` when one was sent (the admin UI reuses it on a retry and mints a
+    // fresh one per user action — exactly the semantics we need), otherwise a hash of the
+    // edit itself INCLUDING the pre-edit quantities. That fallback is self-correcting: a
+    // retry after a committed edit reads the new quantities, computes `delta === 0` and
+    // never reaches the ledger at all.
+    const editToken =
+      requestIdempotencyKey?.trim() ||
+      `auto:${createHash('sha256')
+        .update(
+          JSON.stringify(
+            itemsToUpdate
+              .map((item) => [item.id, item.quantity, updateMap.get(item.id)])
+              .sort((left, right) => String(left[0]).localeCompare(String(right[0])))
+          )
+        )
+        .digest('hex')
+        .slice(0, 32)}`;
+    const editReference = `${orderId}:${editToken}`;
+    const actorLabel = await this.resolveAdminActorLabel(adminUserId);
+
+    const result = await this.fastify.prisma.$transaction(async (tx) => {
       const updatedItems: Array<{
         id: string;
         quantity: number;
@@ -6071,30 +6745,36 @@ export class OrdersService {
         const delta = newQty - item.quantity;
 
         if (order.status === OrderStatus.CONFIRMED && delta !== 0) {
-          if (delta > 0) {
-            const decremented = await tx.inventory.updateMany({
-              where: {
+          // A larger line takes more stock off the shelf (negative movement) and a smaller
+          // line puts it back. Guard semantics are unchanged; the ledger row is the new part.
+          try {
+            await applyStockMovements(tx, [
+              {
                 variantId: item.variantId,
-                quantity: { gte: delta }
-              },
-              data: {
-                quantity: { decrement: delta }
+                delta: -delta,
+                type: 'ORDER_ITEM_EDIT',
+                idempotencyKey: buildStockIdempotencyKey('order-item', editReference, item.variantId),
+                reason: `Order ${orderId} line ${item.id} changed from ${item.quantity} to ${newQty} by admin`,
+                actor: { type: 'ADMIN', adminUserId, label: actorLabel },
+                orderId
               }
-            });
-            if (decremented.count === 0) {
+            ]);
+          } catch (stockError) {
+            if (stockError instanceof InsufficientStockError) {
               throw new AppError(
                 ERROR_CODES.INSUFFICIENT_STOCK,
                 `Insufficient stock for variant ${item.variantId}`,
                 422
               );
             }
-          } else {
-            await tx.inventory.updateMany({
-              where: { variantId: item.variantId },
-              data: {
-                quantity: { increment: Math.abs(delta) }
-              }
-            });
+            if (stockError instanceof MissingInventoryRowError) {
+              throw new AppError(
+                ERROR_CODES.INSUFFICIENT_STOCK,
+                `Insufficient stock for variant ${item.variantId}`,
+                422
+              );
+            }
+            throw stockError;
           }
         }
 
@@ -6118,13 +6798,25 @@ export class OrdersService {
         data: { subtotal: newSubtotal, total: newTotal }
       });
 
+      // Keep the amount still to be collected in step with the order. Reaching here means
+      // nothing has been captured (the gate above refused every captured state), so this is
+      // the figure the courier collects on a COD order or that a later prepaid checkout will
+      // charge — it must never be left at the pre-edit total. This is the invariant the
+      // defect broke: `order.total` and `payment.amount` can no longer silently disagree.
+      if (order.payment && newTotal !== order.payment.amount && tx.payment?.updateMany) {
+        await tx.payment.updateMany({
+          where: { id: order.payment.id, status: { notIn: capturedStatuses } },
+          data: { amount: newTotal }
+        });
+      }
+
       await tx.orderStatusHistory.create({
         data: {
           orderId,
           fromStatus: order.status,
           toStatus: order.status,
           triggeredBy: `admin:${adminUserId}`,
-          note: 'Items updated by admin'
+          note: `Items updated by admin — order total ${order.total} → ${newTotal} paise`
         }
       });
 
@@ -6140,6 +6832,12 @@ export class OrdersService {
         }))
       };
     });
+
+    if (order.status === OrderStatus.CONFIRMED) {
+      await this.invalidateProductsListCacheAfterCommit({ orderId, cause: 'admin-order-item-edit' });
+    }
+
+    return result;
   }
 
   /**
@@ -6191,6 +6889,7 @@ export class OrdersService {
             orderNumber: true,
             status: true,
             paymentMode: true,
+            deliveryEnabled: true,
             user: { select: { email: true, phone: true } },
             payment: { select: { status: true, providerPaymentId: true, amount: true } },
             items: { select: { variantId: true, quantity: true } },
@@ -6203,6 +6902,10 @@ export class OrdersService {
     if (!shipment) {
       throw new AppError(ERROR_CODES.NOT_FOUND, 'Shipment not found', 404);
     }
+    this.assertOrderHasDelivery(
+      shipment.order,
+      'Cannot check the courier: this order was placed without delivery.'
+    );
     if (!shipment.awbNumber) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, 'Shipment has no AWB number — cannot sync', 400);
     }
@@ -6323,37 +7026,73 @@ export class OrdersService {
         shipment.order.status !== nextOrderStatus &&
         canTransitionOrder(shipment.order.status, nextOrderStatus)
       ) {
-        await tx.order.update({
-          where: { id: shipment.order.id },
-          data: { status: nextOrderStatus }
-        });
-        await tx.orderStatusHistory.create({
-          data: {
+        // Claim the transition with the same compare-and-set the customer/admin cancel
+        // paths use. Two concurrent manual syncs both read `CONFIRMED` off the snapshot
+        // above; without this gate both would flip the order and both would run the
+        // cancel side-effects (double restore, double refund). Exactly one claim wins —
+        // the loser leaves the status alone and skips the side-effects, but still keeps
+        // the tracking events it just wrote rather than rolling the whole sync back.
+        let statusClaimed = true;
+        try {
+          await this.updateOrderStatusWithCas({
+            tx,
             orderId: shipment.order.id,
-            fromStatus: shipment.order.status,
-            toStatus: nextOrderStatus,
-            triggeredBy: 'SHIPPING_WEBHOOK',
-            note: `Manual sync from ${shipment.provider}: provider reports ${latestStatus}`
+            fromStatus: shipment.order.status as OrderStatus,
+            toStatus: nextOrderStatus
+          });
+        } catch (casError) {
+          if (casError instanceof AppError && casError.code === ERROR_CODES.CONFLICT) {
+            statusClaimed = false;
+            this.fastify.log?.warn(
+              {
+                shipmentId: shipment.id,
+                orderId: shipment.order.id,
+                fromStatus: shipment.order.status,
+                toStatus: nextOrderStatus
+              },
+              'courier sync lost the order-status race; skipping duplicate cancel side-effects'
+            );
+          } else {
+            throw casError;
           }
-        });
+        }
+
+        if (statusClaimed) {
+          await tx.orderStatusHistory.create({
+            data: {
+              orderId: shipment.order.id,
+              fromStatus: shipment.order.status,
+              toStatus: nextOrderStatus,
+              triggeredBy: 'SHIPPING_WEBHOOK',
+              note: `Manual sync from ${shipment.provider}: provider reports ${latestStatus}`
+            }
+          });
+        }
 
         // Courier-driven cancellation surfaced via manual sync: run the SAME
         // side-effects as the webhook/poll paths — restore inventory, release
         // coupon usage, refund captured prepaid. Without this, a sync-detected
         // cancel flipped the order silently and stranded the customer's money.
-        if (nextOrderStatus === OrderStatus.CANCELLED) {
+        if (statusClaimed && nextOrderStatus === OrderStatus.CANCELLED) {
           if (
             shipment.order.status === OrderStatus.CONFIRMED ||
             shipment.order.status === OrderStatus.PROCESSING ||
             shipment.order.status === OrderStatus.SHIPPED ||
             shipment.order.status === OrderStatus.OUT_FOR_DELIVERY
           ) {
-            await restoreOrderInventoryOnCancel(tx, {
-              id: shipment.order.id,
-              paymentMode: shipment.order.paymentMode,
-              items: shipment.order.items,
-              statusHistory: shipment.order.statusHistory
-            });
+            await restoreOrderInventoryOnCancel(
+              tx,
+              {
+                id: shipment.order.id,
+                paymentMode: shipment.order.paymentMode,
+                items: shipment.order.items,
+                statusHistory: shipment.order.statusHistory
+              },
+              {
+                actor: { type: 'SYSTEM', label: `courier-sync:${shipment.provider}` },
+                reason: `Restocked by courier-reported cancellation of order ${shipment.order.id}`
+              }
+            );
             await releaseCouponUsageForOrder(tx, shipment.order.id);
           }
         }

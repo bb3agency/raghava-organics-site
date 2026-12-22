@@ -375,6 +375,8 @@ const orderListItemSchema = {
     shipBlockReason: { anyOf: [{ type: 'string', maxLength: 240 }, { type: 'null' }] },
     // Merchant-fulfilled local delivery (selectedShippingProvider = LOCAL) — no courier involved.
     isLocalDelivery: { type: 'boolean' },
+    // false = placed while the ops delivery switch was off; hide everything about shipping.
+    deliveryEnabled: { type: 'boolean' },
     shippingMode: { type: 'string', enum: ['MANUAL'], maxLength: 10 }
   }
 } as const;
@@ -523,6 +525,8 @@ const adminOrderDetailSchema = {
     shipmentBookingError: { anyOf: [{ type: 'string', maxLength: 1000 }, { type: 'null' }] },
     shipmentBookingFailedAt: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] },
     isLocalDelivery: { type: 'boolean' },
+    // false = placed while the ops delivery switch was off; hide everything about shipping.
+    deliveryEnabled: { type: 'boolean' },
     shippingMode: { type: 'string', enum: ['MANUAL'], maxLength: 10 },
     notes: { anyOf: [{ type: 'string', maxLength: 2000 }, { type: 'null' }] },
     createdAt: { type: 'string', maxLength: 64 },
@@ -780,7 +784,8 @@ export const adminListOrdersSchema = {
       search: { type: 'string', maxLength: 100 },
       paymentMode: { type: 'string', enum: ['PREPAID', 'COD'], maxLength: 10 },
       sort: { type: 'string', enum: ['newest', 'oldest'], maxLength: 10 },
-      refund: { type: 'string', enum: ['owed'], maxLength: 10 }
+      refund: { type: 'string', enum: ['owed'], maxLength: 10 },
+      deliveryEnabled: { type: 'boolean' }
     }
   },
   response: {
@@ -961,12 +966,19 @@ export const cancelMyOrderSchema = {
     }
   },
   querystring: emptyQuerystringSchema,
+  // `refundAmountPaise` is deliberately ABSENT (removed in core 0.6.1). It used to be
+  // accepted here, and the service only capped it upward, so `{"refundAmountPaise": 1}`
+  // fully cancelled the order — status CANCELLED, inventory restored, coupon released,
+  // shipment cancellation queued — while refunding one paisa and leaving the rest as an
+  // "owed" refund for someone to chase by hand. Deciding a PARTIAL refund amount is an
+  // admin decision and lives only on `adminCancelOrderSchema` /
+  // `adminUpdateOrderStatusSchema`. A customer cancel always refunds the full refundable
+  // balance. With `additionalProperties: false`, sending the field is now a 400.
   body: {
     type: 'object',
     additionalProperties: false,
     properties: {
-      reason: { type: 'string', maxLength: 500 },
-      refundAmountPaise: { type: 'integer', minimum: 1, maximum: 1000000000 }
+      reason: { type: 'string', maxLength: 500 }
     }
   },
   response: {
@@ -1391,6 +1403,8 @@ const boardOrderItemSchema = {
     shipBlockReason: { anyOf: [{ type: 'string', maxLength: 240 }, { type: 'null' }] },
     // Merchant-fulfilled local delivery (selectedShippingProvider = LOCAL) — no courier involved.
     isLocalDelivery: { type: 'boolean' },
+    // false = placed while the ops delivery switch was off; hide everything about shipping.
+    deliveryEnabled: { type: 'boolean' },
     shippingMode: { type: 'string', enum: ['MANUAL'], maxLength: 10 }
   }
 } as const;

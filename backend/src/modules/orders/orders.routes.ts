@@ -134,12 +134,18 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
     );
   }
   if (isProductionWithoutAllowlist(shippingWebhookAllowlistRules)) {
+    // An empty allowlist is DISABLED, not deny-all: every source IP reaches the route. The only
+    // thing standing between the internet and order/payment state is the provider webhook token,
+    // which processShippingWebhook now requires (fail closed). Do not describe the allowlist as a
+    // compensating control for a missing token — that claim was false and is what made the
+    // accept-all token path look safe.
     fastify.log.warn(
       {
         envKey: webhookAllowlistEnvKeyForProvider('Shipping'),
-        remediation: 'Set SHIPPING_WEBHOOK_ALLOWLIST_CIDR via Ops UI before go-live'
+        remediation:
+          'Set SHIPPING_WEBHOOK_ALLOWLIST_CIDR via Ops UI before go-live, AND configure DELHIVERY_WEBHOOK_TOKEN / SHIPROCKET_WEBHOOK_TOKEN — without a token every courier callback is rejected with 401'
       },
-      'Shipping webhook IP allowlist is empty — provider token/signature checks still apply'
+      'Shipping webhook IP allowlist is empty (disabled) — all source IPs reach the route; the provider webhook token is the only authentication'
     );
   }
 
@@ -211,7 +217,14 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
     async (request) => {
       const user = getCurrentUser(request);
       const params = request.params as { id: string };
-      return ordersService.cancelMyOrder(user.sub, params.id, request.body as CancelOrderInput | undefined);
+      // Customer cancel takes a reason only — never an amount. `cancelMyOrderSchema`'s
+      // `additionalProperties: false` already rejects anything else, and the narrow cast
+      // keeps the service from ever seeing a `refundAmountPaise` again.
+      return ordersService.cancelMyOrder(
+        user.sub,
+        params.id,
+        request.body as { reason?: string } | undefined
+      );
     }
   );
 
@@ -686,7 +699,16 @@ export async function registerOrdersRoutes(fastify: FastifyInstance): Promise<vo
       const adminUser = getCurrentUser(request);
       const params = request.params as { id: string };
       const body = request.body as { updates: Array<{ orderItemId: string; quantity: number }> };
-      return ordersService.adminUpdateOrderItems(adminUser.sub, params.id, body.updates);
+      // The HTTP idempotency key (when the client sent one) scopes the stock-movement
+      // ledger keys so a retry of this exact edit cannot deduct twice.
+      const rawIdempotencyKey = request.headers['idempotency-key'];
+      const idempotencyKey = Array.isArray(rawIdempotencyKey) ? rawIdempotencyKey[0] : rawIdempotencyKey;
+      return ordersService.adminUpdateOrderItems(
+        adminUser.sub,
+        params.id,
+        body.updates,
+        idempotencyKey ?? null
+      );
     }
   );
 
