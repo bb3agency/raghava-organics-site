@@ -149,7 +149,7 @@ describe('OrdersService createOrder — COD', () => {
         usesCount: 0,
         isActive: true,
         validFrom: new Date('2026-01-01T00:00:00.000Z'),
-        validUntil: new Date('2026-12-31T23:59:59.000Z'),
+        validUntil: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
         applicableTo: null
       };
       const tx: ReturnType<typeof buildTx> & Record<string, unknown> = buildTx(true);
@@ -804,7 +804,13 @@ describe('OrdersService cancelMyOrder — cancellation window', () => {
         findUnique: vi.fn().mockResolvedValue({ cancellationWindowHours: windowHours })
       },
       orderStatusHistory: { create: vi.fn().mockResolvedValue(undefined), findFirst: vi.fn().mockResolvedValue(null) },
-      inventory: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
+      inventory: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findUnique: vi
+          .fn()
+          .mockResolvedValue({ quantity: 5, lowStockThreshold: 0, lowStockAlerted: false })
+      },
+      inventoryAdjustment: { create: vi.fn().mockResolvedValue({ id: 'adj_1' }) },
       couponUsage: {
         findMany: vi.fn().mockResolvedValue([]),
         delete: vi.fn().mockResolvedValue(undefined)
