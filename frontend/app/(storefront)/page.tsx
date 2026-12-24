@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import { ProductCardSkeleton } from "@/components/product/ProductCardSkeleton";
 import { getStoreCategories } from "@/lib/categories";
+import { mainAddress, OPEN_GRAPH } from "@/components/storefront/page-metadata";
 import { HeroSection } from "@/components/storefront/home/HeroSection";
 import { CategoryShowcase } from "@/components/storefront/home/CategoryShowcase";
 import { FeaturedProducts } from "@/components/storefront/home/FeaturedProducts";
@@ -13,14 +14,19 @@ import { APP_NAME } from "@/lib/constants";
 import {
   STORE_TAGLINE_SHORT,
   HOME_META_DESCRIPTION,
-  HOME_META_DESCRIPTION_NO_DELIVERY,
+  HOME_META_DESCRIPTION_DELIVERY,
 } from "@/lib/content";
 
 export async function generateMetadata() {
   const { deliveryEnabled } = await getPublicStoreConfig();
   const title = `${APP_NAME} — ${STORE_TAGLINE_SHORT}`;
-  const description = deliveryEnabled ? HOME_META_DESCRIPTION : HOME_META_DESCRIPTION_NO_DELIVERY;
-  return { title, description, openGraph: { title, description, type: "website" as const } };
+  const description = deliveryEnabled ? HOME_META_DESCRIPTION_DELIVERY : HOME_META_DESCRIPTION;
+  return {
+    title: { absolute: title },
+    description,
+    alternates: mainAddress("/"),
+    openGraph: { ...OPEN_GRAPH, title, description },
+  };
 }
 
 function ProductSectionSkeleton({

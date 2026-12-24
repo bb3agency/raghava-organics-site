@@ -18,9 +18,8 @@ export const CART_EMPTY_BLURB =
 export const PRODUCT_ORIGIN_DEFAULT = "Telangana, India";
 export const PRODUCT_CERTIFICATION_DEFAULT = "Naturally grown, Lab-tested";
 
-/** Homepage SEO description. */
+/** SEO description of every page without its own, so it promises no delivery. */
 export const HOME_META_DESCRIPTION =
-  "Native-seed fruits, vegetables, and traditional spices from 120+ partner farmers across Telangana. Lab-tested for 300+ pesticide residues. Delivered within 48 hours.";
-/** Shown instead while delivery is switched off. */
-export const HOME_META_DESCRIPTION_NO_DELIVERY =
   "Native-seed fruits, vegetables, and traditional spices from 120+ partner farmers across Telangana. Lab-tested for 300+ pesticide residues.";
+/** Homepage description while delivery is switched on. */
+export const HOME_META_DESCRIPTION_DELIVERY = `${HOME_META_DESCRIPTION} Delivered within 48 hours.`;
