@@ -1,10 +1,14 @@
+import { cache } from "react";
 import Link from "next/link";
 import Image from "next/image";
+import { notFound } from "next/navigation";
 import { ChevronRight, Leaf } from "lucide-react";
+import { listPath, mainAddress } from "@/components/storefront/page-metadata";
 import { ProductGrid } from "@/components/product/ProductGrid";
 import { StorefrontPagination } from "@/components/product/StorefrontPagination";
 import { getStoreCategories } from "@/lib/categories";
 import {
+  decodeSlug,
   fetchStorefrontCategoryProducts,
   type StorefrontProductSort,
 } from "@/lib/storefront-products";
@@ -26,10 +30,21 @@ function formatCategoryName(slug: string): string {
     .join(" ");
 }
 
-export async function generateMetadata({ params }: CategoryProductsPageProps) {
+/** Null when it cannot be loaded; the name is then made from the address. */
+const getCategory = cache(async (slugParam: string) => {
+  const slug = decodeSlug(slugParam);
+  return (await getStoreCategories()).find((c) => c.slug === slug) ?? null;
+});
+
+export async function generateMetadata({ params, searchParams }: CategoryProductsPageProps) {
   const { slug } = await params;
-  const name = formatCategoryName(slug);
-  return { title: `${name} — Naturally Grown Products` };
+  const name = (await getCategory(slug))?.name || formatCategoryName(decodeSlug(slug));
+  const { page } = await searchParams;
+  const known = await getCategory(slug);
+  return {
+    title: `${name} — Naturally Grown Products`,
+    alternates: known ? mainAddress(listPath(`/categories/${known.slug}`, page)) : undefined,
+  };
 }
 
 export default async function CategoryProductsPage({
@@ -43,17 +58,18 @@ export default async function CategoryProductsPage({
   const sort: StorefrontProductSort = VALID_SORTS.has(query.sort as StorefrontProductSort)
     ? (query.sort as StorefrontProductSort)
     : "newest";
-  const [{ products, meta }, categories] = await Promise.all([
+  const [category, { products, meta, failure }] = await Promise.all([
+    getCategory(slug),
     fetchStorefrontCategoryProducts(slug, { page, limit, sort }),
-    getStoreCategories(),
   ]);
-  const category = categories.find((cat) => cat.slug === slug) ?? null;
-  const categoryName = category?.name ?? formatCategoryName(slug);
+  if (failure === "not-found") notFound();
+  const categoryName = category?.name || formatCategoryName(decodeSlug(slug));
   // Only show the hero visual for a real merchant-uploaded image — never the placeholder.
   const heroImage = category?.imageUrl?.trim() ? category.image : null;
 
   const total = meta?.total ?? products.length;
   const totalPages = meta?.totalPages ?? 1;
+  const pastLastPage = page > 1 && total > 0;
 
   return (
     <div className="flex min-h-screen flex-col bg-[#eff5ee] pb-16">
@@ -83,7 +99,9 @@ export default async function CategoryProductsPage({
             <p className="mt-2 text-sm font-medium text-[#23403d]/75">
               {total > 0
                 ? `${total} active product${total !== 1 ? "s" : ""}`
-                : "Products in this category will appear when marked Active in admin"}
+                : failure
+                  ? "Products are unavailable right now"
+                  : "No products in this category yet"}
             </p>
           </div>
           {heroImage && (
@@ -116,16 +134,24 @@ export default async function CategoryProductsPage({
           <div className="flex flex-col items-center gap-4 rounded-2xl border border-dashed border-[#c5dac2] bg-white py-24 text-center">
             <Leaf className="size-14 text-[#23403d]/25" aria-hidden />
             <p className="font-heading text-xl font-semibold text-[#23403d]">
-              No products in this category yet
+              {failure
+                ? "We could not load our products"
+                : pastLastPage
+                  ? "There are no products on this page"
+                  : "No products in this category yet"}
             </p>
             <p className="max-w-md text-sm text-[#767676]">
-              Active products assigned to this category in admin will show up here.
+              {failure
+                ? "This is a problem on our side. Please try again in a few minutes."
+                : pastLastPage
+                  ? "This category has fewer pages."
+                  : "Please check back soon."}
             </p>
             <Link
-              href="/products"
+              href={pastLastPage ? `/categories/${slug}` : "/products"}
               className="mt-2 inline-flex h-10 items-center justify-center rounded-full bg-[#23403d] px-6 text-sm font-bold text-white transition-colors hover:bg-[#ec6e55]"
             >
-              Browse all products
+              {pastLastPage ? "Go to the first page" : "Browse all products"}
             </Link>
           </div>
         )}

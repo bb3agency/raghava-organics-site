@@ -266,6 +266,7 @@ function Lightbox({
 }) {
   const image = items[index]!;
   const touchStartX = useRef<number | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const goPrev = useCallback(() => {
@@ -276,12 +277,25 @@ function Lightbox({
     onNavigate((index + 1) % items.length);
   }, [index, items.length, onNavigate]);
 
-  // Keyboard nav + focus handling. Escape closes, arrows page, and the dialog
-  // takes focus so screen readers announce it.
+  // The dialog takes focus when it opens, so screen readers announce it. Not on
+  // every photo: that would move the focus away from Next.
   useEffect(() => {
     closeButtonRef.current?.focus();
+  }, []);
+
+  // Keyboard nav. Escape closes, arrows page, Tab stays inside the dialog.
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Tab") {
+        const buttons = [...dialogRef.current!.querySelectorAll("button")].filter(
+          (button) => button.getClientRects().length > 0,
+        );
+        const position = buttons.findIndex((button) => button === document.activeElement);
+        const leaving = event.shiftKey ? position <= 0 : position === -1 || position === buttons.length - 1;
+        if (!leaving) return;
+        event.preventDefault();
+        buttons.at(event.shiftKey ? -1 : 0)?.focus();
+      } else if (event.key === "Escape") onClose();
       else if (event.key === "ArrowLeft") goPrev();
       else if (event.key === "ArrowRight") goNext();
     };
@@ -299,6 +313,7 @@ function Lightbox({
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-label={image.caption || `Photo from ${photoDate}`}

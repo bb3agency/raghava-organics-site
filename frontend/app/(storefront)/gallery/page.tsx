@@ -2,14 +2,15 @@ import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { getServerApiBaseUrl } from "@/lib/api-base";
 import type { GalleryImage } from "@/lib/gallery-api";
+import { mainAddress } from "@/components/storefront/page-metadata";
 import { APP_NAME } from "@/lib/constants";
 import { GalleryTimeline } from "@/components/storefront/GalleryTimeline";
 
 export const metadata: Metadata = {
-  title: `Gallery | ${APP_NAME}`,
+  title: "Gallery",
   description:
     "A glimpse into our organic fields, partner farms, and the people who grow your food.",
-  alternates: { canonical: "/gallery" },
+  alternates: mainAddress("/gallery"),
 };
 
 // Rendered dynamically so the merchant's Admin → Gallery changes (enable/disable toggle
