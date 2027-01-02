@@ -3,10 +3,14 @@
 # Usage (always with base file):
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d backend workers
 #
-# Requires Docker Compose v2.24+ for depends_on: !reset
+# Requires Docker Compose v2.24.4+ (!reset and !override)
 
 services:
   backend:
+    # Nginx on this server is the only way in to the API.
+    # !override replaces the base file's list instead of adding to it.
+    ports: !override
+      - "127.0.0.1:${BACKEND_PORT:-3000}:3000"
     depends_on: !reset
       redis:
         condition: service_healthy
